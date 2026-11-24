@@ -14,9 +14,10 @@
 # 出来的镜像长这样 (挂到板子上就是 /mnt/aging):
 #   /mnt/aging/
 #     AGING_USB_MODE          ← 标记 (start.sh 看到它就进 U 盘模式)
-#     启动老化测试              ← **工人双击的就是它** (原生二进制, 见 §⑦b)
+#     双击打开老化测试          ← **工人双击的就是它** (原生二进制, 见 §⑦b)
+#                               (2026-11-16 改名: 原来叫「启动老化测试」——
+#                                工人不一定知道点它干嘛, 名字要自己说明自己)
 #     start.sh                ← 服务启动脚本 (启动器内部调它)
-#     怎么启动.txt             ← 给工人看的说明
 #     config.yaml  requirements.txt
 #     server/  static/  docs/
 #     scripts/                ← **只有「运行时 + 诊断」那几类**(其余排除, 见 §③)
@@ -44,8 +45,24 @@
 #   · 不联网 (wheels 必须已经备好);
 #   · 不 rm -rf (输出目录必须不存在或为空 —— 免得误删上一次的结果)。
 set -eu
+# ⚠️ 2026-11-16 复查 (F): **加上 pipefail** —— 没有它, 管道的退出码只看
+#    **最后一段** ⇒ 前面几段失败会被静默吞掉。这个脚本最怕这个:
+#    `find ... | while read` 里 find 要是中途报错(权限 / 目录没了),
+#    文件就**少拷了几个**, 而打包照样报「成功」⇒ 出来的镜像缺文件 ⇒
+#    换台设备就起不来(§4.1「镜像可搬迁」那条老坑)。
+#    ⇒ 同时把几处「末尾是 head / grep -q」的管道补上 `|| true`
+#      (它们命中就提前退出 ⇒ 上游吃 SIGPIPE(141) ⇒ pipefail 下会被当成
+#       「这一步失败」⇒ 打包在最后一步莫名中止)。
+set -o pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ⚠️ **一键启动器的文件名**(2026-11-16 用户定的): 原来叫「启动老化测试」——
+#   工人点开文件管理器, 看到这个名字**不知道点它会发生什么**(「启动」两个字
+#   像是某个服务, 不像是「打开这个应用」)⇒ 改成**自己把话说清楚**的名字:
+#   「双击打开老化测试」—— 文件管理器里一眼就知道该点哪个。
+#   ⚠️ **只有这一个地方定义它** —— 别在别处再抄一遍名字(抄第二份 = 迟早不一致)。
+LAUNCHER_NAME="双击打开老化测试"
 
 OUT_DIR=""
 DEPS_DIR=""
@@ -150,6 +167,12 @@ done
 #     排除的是**打包/部署**那几类(产线上一个都用不上)。
 #   ⚠️ `probe_rp_gpio_write.py` 也排除 —— 开发期探针, 跟 deb 版
 #     (build_deb.sh 的白名单)保持一致。
+#   ⚠️ **`uninstall.sh` 也排除**(2026-11-16 复查) —— 它是「把应用删干净」
+#     的脚本(只有 deb 装出来的那份才有这个能力, 见 server/cleanup.py)。
+#     U 盘版的「应用」就是**这根盘** ⇒ 盘上**永远不该有**删除能力:
+#     工人(或误操作)跑一下, 连应用带盘上的历史一起没了。
+#     ⇒ 排除名单、手册那份名单、tests/test_usb_image_anchors.py 的
+#       NOT_ON_STICK —— **三处必须一致**(那个测试逐个对账)。
 #   ⚠️ `check_deps.sh` **必须带** —— `start.sh` 启动时会跑它做自检。
 copy_tree_except() {   # $1=源目录 $2=目标目录 $3...=要**排除**的文件名
     local src="$1" dst="$2"
@@ -172,10 +195,24 @@ copy_tree_except() {   # $1=源目录 $2=目标目录 $3...=要**排除**的文�
         cp -p "$src/$f" "$dst/$f"
     done
 }
+# ⚠️ **`calibrate_gpu_benchmarks.py` 也不上盘**(2026-11-16 复查): 它是
+#   **开发期标定工具** —— `--write` 会**直接重写** `server/tests/gpu_benchmarks.py`
+#   里的判定阈值 ⇒ 盘上带着它 = 产线上跑一次就能把**所有板子**的 GPU 判定
+#   标准换掉(好板可能判不合格、坏板可能判合格)⇒ 返修/放行两个方向都可能被
+#   带偏。⇒ 它属于「开发期」, 不属于「运行时 + 诊断」。
+# ⚠️ **`clock_sync.sh` 也不上盘**(2026-11-18) —— 它是「按 NTP 把**系统时钟**
+#   拨准」的 root 脚本, 服务只认**绝对路径** `/usr/local/sbin/aging-test-clock-sync`
+#   (那是**设备版 deb 装机**时 postinst 装到**包外面**的)⇒ 盘上这一份**永远
+#   用不上**, 却是一份「能改系统时钟」的东西躺在可拔可插的介质上 ⇒ 不带。
+#   ⇒ U 盘版照样有第一/第二道防线(开跑前只读问 NTP + 轮内时间线),
+#     只是「拨系统时钟」这一步在 U 盘版上没有 —— 详见 §9.3.4.2。
 copy_tree_except "$PROJECT_ROOT/scripts" "$OUT_DIR/scripts" \
     build_deb.sh build_usb_image.sh verify_deb.sh deploy.sh \
     install_desktop_icon.sh prepare_for_firmware.sh find_pi5_label.py \
-    install_deps.sh probe_rp_gpio_write.py
+    install_deps.sh probe_rp_gpio_write.py \
+    uninstall.sh \
+    calibrate_gpu_benchmarks.py \
+    clock_sync.sh
 for f in start.sh config.yaml requirements.txt; do
     [ -f "$PROJECT_ROOT/$f" ] && cp -p "$PROJECT_ROOT/$f" "$OUT_DIR/$f"
 done
@@ -204,7 +241,7 @@ else
     mkdir -p "$OUT_DIR/wheels"
     cp -p "$WHEELS_DIR"/*.whl "$OUT_DIR/wheels/" 2>/dev/null || true
 fi
-n_whl="$(ls "$OUT_DIR"/wheels/*.whl 2>/dev/null | wc -l)"
+n_whl="$(ls "$OUT_DIR"/wheels/*.whl 2>/dev/null | wc -l || true)"
 log "   wheel: $n_whl 个"
 if [ "$n_whl" -eq 0 ] && [ "$NO_VENV" = "0" ]; then
     die "一个 wheel 都没有 —— venv 建不起来
@@ -316,10 +353,10 @@ gen_wrapper glmark2-es2-wayland glmark2-es2-wayland.bin
 #    静态链接的启动器换台设备照样能跑。
 log "⑦b 打一键启动器"
 if command -v gcc >/dev/null 2>&1; then
-    if gcc -O2 -static -Wall -o "$OUT_DIR/启动老化测试" \
+    if gcc -O2 -static -Wall -o "$OUT_DIR/$LAUNCHER_NAME" \
               "$PROJECT_ROOT/scripts/usb_launcher.c" 2>"$OUT_DIR/.gcc.log"; then
-        chmod 755 "$OUT_DIR/启动老化测试"
-        log "   启动老化测试 ✓ ($(file -b "$OUT_DIR/启动老化测试" 2>/dev/null | cut -c1-40))"
+        chmod 755 "$OUT_DIR/$LAUNCHER_NAME"
+        log "   $LAUNCHER_NAME ✓ ($(file -b "$OUT_DIR/$LAUNCHER_NAME" 2>/dev/null | cut -c1-40))"
     else
         warn "   编不出来 —— 看 $OUT_DIR/.gcc.log"
         warn "   ⇒ 工人双击 start.sh 会变成「显示源码」, 得用终端 bash start.sh"
@@ -361,11 +398,15 @@ U 盘版应用 —— 由 scripts/build_usb_image.sh 生成
 构建主机: $(uname -m) / python $PYV
 EOF
 
-# ── 版本戳 ───────────────────────────────────────────────────────────
-#   产线那边**分不清手上这根盘是哪一版** ⇒ 旧盘(满核 8 线程)一直流出去 ⇒
-#   板子成批硬复位。⇒ 这一份给工人/产线一个能看懂的答案 + **自查命令**。
+# ── 读出厂参数(核数 / 旋钮上下界) ────────────────────────────────────
+#   这一段只做一件事: 把**出厂闸门要用的那几个数**从镜像里读出来
+#   (出厂默认核数 / 代码硬上限 / 旋钮 max / 旋钮 min / 前端夹子 / 兜底在不在)。
 #
-#   ⚠️ **这里只读文本、只写文本**, 不执行镜像里的任何东西。
+#   ⚠️ **2026-11-16: 原来这里还会生成「版本.txt」**(给产线认盘用的版本戳) ——
+#     **用户定了: 盘上那几个 txt 不需要, 用户知道怎么用就行, 不用管版本问题**
+#     ⇒ 版本戳**去掉了** ⇒ 镜像里不再有「版本.txt」。
+#     ⇒ 下面这些读取**一根都没删** —— 它们是**出厂闸门的输入**, 不是版本信息。
+#   ⚠️ **这里只读文本**, 不执行镜像里的任何东西。
 # ⚠️ **2026-11-10: 「出厂默认」必须从 `defaults.cpu` 段里读** —— 以前是
 #   「文件里第一条 `threads:`」(grep -m1)⇒ 哪天别的段里也出现一个
 #   `threads:`, 读到的就**不是 cpu 的那个** ⇒ 而这个数要拿去做**交叉校验**
@@ -393,8 +434,12 @@ _cfg_threads="$(awk '
         exit
     }
 ' "$OUT_DIR/config.yaml" 2>/dev/null || true)"
+# ⚠️ 末尾的 `|| true`: 读不到**不是**致命错(下面那句 `_code_cap="${_code_cap:-0}"`
+#    就是为「读不到」准备的 ⇒ 读不到按 0 处理, 后面那道闸门会拦住)⇒
+#    但 pipefail 下 `grep` 没命中(退出码 1)会让**整条管道**失败 ⇒
+#    打包在读参数这一步就中止 ⇒ 明明只是「读不到一个数」。
 _code_cap="$(grep -m1 -E '^MAX_STRESS_THREADS[[:space:]]*=' "$OUT_DIR/server/tests/cpu.py" 2>/dev/null \
-                | sed -e 's/[^0-9]*\([0-9]\+\).*/\1/')"
+                | sed -e 's/[^0-9]*\([0-9]\+\).*/\1/' || true)"
 _cfg_threads="${_cfg_threads:-0}"
 _code_cap="${_code_cap:-0}"
 # 旋钮能拧到几核 = 页面上那个输入框的 max(从镜像里的 index.html 读)
@@ -549,62 +594,32 @@ log "   出厂断言: 出厂默认 $_eff 核 / 旋钮上限 $_reach 核(≤8) / 
 
 _dead_guard="无"
 if grep -rq 'cpu_evidence_cut_short' "$OUT_DIR/server/" 2>/dev/null; then _dead_guard="有"; fi
-_git_ver="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo 无git)"
-cat > "$OUT_DIR/版本.txt" <<EOF
-老化测试 U 盘镜像 —— 版本戳
-============================
-构建时间: $(date '+%Y-%m-%d %H:%M:%S')
-代码版本: $_git_ver
-构建主机: $(uname -m) / python ${PYV:-未知}
+# ⚠️ **不再生成「版本.txt」**(2026-11-16 用户定的): 「盘上那几个 txt 文件不需要,
+#   用户知道怎么用就行了, 不用管这些版本问题」⇒ 镜像里**不再带版本戳**。
+#   ⇒ 原来那套「怎么确认手上这根盘是哪一版」的三条 grep 也就没了 —— 它本来
+#     就是给产线查旧盘用的, 现在不用查了。
+#   ⚠️ **下面这几行仍然要在** —— 它们是**出厂闸门**(核数默认/上限/旋钮上下界
+#     和「死在加压途中 ⇒ 判 failed」的兜底有没有带上), 不是版本戳:
+#     ① $_cfg_threads / $_code_cap / $_reach / $_knob_min 的断言在上面;
+#     ② $_dead_guard 只用来**校验兜底在不在**。
+#   ⇒ 「怎么启动」那份说明(`怎么启动.txt`)**也不写了**(同一天, 用户: 「那个
+#     文档也不需要」)⇒ 镜像里**一个 txt 都不带**(只有 `requirements.txt`,
+#     那是 pip 用的, 不是给人看的说明)。
+if [ "$_dead_guard" != "有" ]; then
+    # ⚠️ **只是提醒, 不是拦**(跟去掉版本戳之前一样 —— 原来这个信息只写在
+    #   版本戳里给人看, 没有当过闸门)。要不要升成硬闸门, 由用户定。
+    warn "⚠️  代码里找不到 cpu_evidence_cut_short ⇒ 「死在加压途中 ⇒ 判 failed
+   不放行」这条兜底**没带上**(原本只是印在版本戳里的信息, 现在印在这儿)"
+fi
+log "   出厂兜底: 「死在加压途中 ⇒ 判 failed 不放行」$_dead_guard"
 
-CPU 加压:
-  · 出厂默认线程数: $([ "$_cfg_threads" = 0 ] && echo "0(按核数)" || echo "$_cfg_threads")
-  · 代码硬上限: $([ "$_code_cap" = 0 ] && echo "无" || echo "$_code_cap 核")
-  · 旋钮上限  : $([ "$_reach" = 0 ] && echo "?" || echo "$_reach 核")
-  · 旋钮下限  : $([ "$_knob_min" = 0 ] && echo "?" || echo "$_knob_min 核")
-  · 「死在加压途中 ⇒ 判 failed 不放行」的兜底: $_dead_guard
-
-怎么确认手上这根盘是哪一版(在盘根目录下跑):
-  grep -m1 "threads:" config.yaml
-      => 必须是  threads: 4
-      => 若是   threads: 8  = 旧盘(出厂默认满核 8 线程, 板子会成批硬复位)
-  grep -m1 -oE 'tests\[t\.name\]\.threads[^>]*min="[0-9]+"' static/index.html
-      => 必须是  min="1"(下界 0 = 「0 = 自动 = 按核数 = 满核」那条路)
-  grep -h "本轮加压峰值" logs/cpu_evidence_*.txt | tail -3
-      => 写「4 线程」= 这一版(出厂默认 4 核); 写「8 线程」= 有人把旋钮拧到满核了
-EOF
-log "   写了「版本.txt」(产线一眼能认出手上这根盘是哪一版)"
-
-cat > "$OUT_DIR/怎么启动.txt" <<'EOF'
-怎么启动老化测试
-=================
-
-① 双击盘里的「启动老化测试」        ← 推荐: 不用开终端, 不用改任何设置
-② 终端里一行:  bash <这个盘>/start.sh
-③ 右键 start.sh → 「以程序方式运行」
-
-⚠️ 别双击 start.sh 本身 —— 那只会「显示源码」: 文件管理器(Nautilus)对
-   **可执行的文本文件**默认是显示而不是运行(它的 executable-text-activation
-   默认值是 'display'), 这板子也没给 .sh 注册默认程序 ⇒ 会用文本编辑器打开。
-   「启动老化测试」是原生程序, 双击直接跑。
-
-1. 把这根 U 盘插到板子上。
-2. 打开「文件」, 点一下这个盘 —— 系统会把它挂上(这一步是自动的)。
-3. 双击「启动老化测试」。
-4. 浏览器会自动打开 http://127.0.0.1:8000, 勾选要测的项目, 点开始。
-   (打 127.0.0.1 不打 localhost: 有的机器 localhost 先解析成 ::1,
-    而服务只听 0.0.0.0(IPv4)⇒ 浏览器会连不上)
-
-跑完拔盘就走 —— 程序、历史记录、报告全在这根盘上, 设备上不留东西。
-
-要停服务: 打开终端, cd 到这个盘, bash ./start.sh stop
-看服务日志: 这个盘里的 logs/server.log
-报告:        这个盘里的 reports/pdf/  (另有一份索引 AGING-REPORTS/INDEX.csv)
-
-⚠️ fio / glmark2 那两项如果显示「error」而不是结果, 是**没被授权执行**
-   (sudo 的白名单里缺了它要跑的那条命令), 不是板子坏了。
-EOF
-log "   写了「怎么启动.txt」(工人双击「启动老化测试」即可)"
+# ⚠️ **不再生成「怎么启动.txt」**(2026-11-16 用户定的): 「盘上那几个 txt
+#   文件不需要, 用户知道怎么用就行了」⇒ **用法说明也不写**。
+#   ⇒ 工人怎么用: 双击盘里的「双击打开老化测试」(原生二进制, §⑦b) ——
+#     文件名自己把话说完了。
+#   ⚠️ **下面几行不是「说明」, 是出厂闸门的输出, 一根都没删** ——
+#     ① 核数出厂断言(上面那段);
+#     ② 「死在加压途中 ⇒ 判 failed 不放行」那条兜底在不在(上面那段)。
 
 # ───────────────────────── ⑩ 自检 ─────────────────────────
 #
@@ -626,7 +641,9 @@ else
     fi
     if [ -x "$TOOLS/bin/glmark2-es2" ]; then
         if out="$("$TOOLS/bin/glmark2-es2" --help 2>&1)"; then
-            if echo "$out" | grep -q -- "--data-path"; then
+            # ⚠️ 用 here-string 不用管道: `grep -q` 命中就退出 ⇒ 上游
+            #    `echo` 会吃 SIGPIPE(141) ⇒ pipefail 下被当成「没找到」。
+            if grep -q -- "--data-path" <<<"$out"; then
                 log "   glmark2 支持 --data-path ✓"
             else
                 warn "   glmark2 的 --help 里没有 --data-path —— wrapper 加的参数它不认"
@@ -718,7 +735,7 @@ else
         mv "$RELOC_DIR" "$OUT_DIR"
     else
         die "挪到 $RELOC_DIR 之后 venv 起不来 ⇒ 镜像里有写死的绝对路径
-     ⇒ 盘插到别的设备上必然失败(新设备上双击「启动老化测试」没反应)。
+     ⇒ 盘插到别的设备上必然失败(新设备上双击「双击打开老化测试」没反应)。
      ⇒ 应用侧的正确做法: 用 <venv>/bin/python3 -m uvicorn, 别调 console script。
      ⇒ 镜像现在留在: $RELOC_DIR"
     fi
@@ -733,9 +750,13 @@ fi
 #    每次打包都在最后一步 die 掉(而镜像是好的、start.sh 是干净的)⇒
 #    **新镜像出不来 ⇒ 产线一直用旧盘 ⇒ 板子成批硬复位**。
 #    ⇒ 必须**先把匹配结果存进变量, 再判非空**。
+# ⚠️ 末尾的 `|| true`: **没匹配是好事**(这道闸门要的就是「没有」)⇒
+#    grep 退出码 1; 而 `head -5` 命中就退出 ⇒ 上游吃 SIGPIPE(141) ⇒
+#    pipefail 下这一整条会被当成失败 ⇒ 打包在最后一步莫名中止
+#    (而镜像其实是好的)。⇒ 这里明确告诉 shell「这一条失败也没关系」。
 _bad="$(sed -e 's/#.*//' "$OUT_DIR/start.sh" 2>/dev/null \
         | grep -nE '\$VENV_DIR"?/bin/' \
-        | grep -v '/bin/python' | head -5)"
+        | grep -v '/bin/python' | head -5 || true)"
 if [ -n "$_bad" ]; then
     printf '%s\n' "$_bad"
     die "start.sh 里还在直接调 venv 的 console script ⇒ 换台设备必坏
@@ -752,7 +773,7 @@ log "       sudo /sbin/mkfs.ext4 -L AGING /dev/sdX"
 log "       sudo mkdir -p /mnt/aging && sudo mount /dev/sdX /mnt/aging"
 log "       sudo cp -a $OUT_DIR/. /mnt/aging/"
 log "       sudo chmod a+rwx /mnt/aging   # 挂载点本身也要可写"
-log "  2. 在板子上插好盘, 在文件管理器里点一下这个盘(会挂上), 双击盘里的「启动老化测试」"
+log "  2. 在板子上插好盘, 在文件管理器里点一下这个盘(会挂上), 双击盘里的「双击打开老化测试」"
 log ""
 log "⚠️ sudoers **不用改**: 应用让 sudo 跑的是 /usr/bin/timeout(或 /usr/bin/env),"
 log "   盘上的 fio/glmark2 只是它的参数 ⇒ 产线现有的白名单继续有效。"

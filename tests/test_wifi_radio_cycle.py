@@ -108,12 +108,14 @@ class FakeBoard:
                  state_seq=None, nm_type=None, rfkill_blocked=False,
                  fail_up_once=False, nm_keeps_down=False,
                  rfkill_stays_blocked=False, up_no_effect=False,
-                 up_gives_dormant=False):
+                 up_gives_dormant=False, scan_rc=0, scan_err=""):
         self.radio_connected = radio_connected
         self.link_state = link_state
         self.cur_state = link_state    # 当前状态(被 `ip link set` 改)
         self.state_seq = list(state_seq) if state_seq else None
         self.scan_out = scan_out
+        self.scan_rc = scan_rc          # `iw ... scan` 的退出码(B8 用)
+        self.scan_err = scan_err        # `iw ... scan` 的 stderr(B8 用)
         self.has_ip = has_ip
         self.ip_addr_fails = ip_addr_fails
         self.nm_type = nm_type
@@ -220,7 +222,7 @@ class FakeBoard:
                 self.rfkill_blocked = False
             return 0, "", ""
         if base == "iw" and "scan" in args:
-            return 0, self.scan_out, ""
+            return self.scan_rc, self.scan_out, self.scan_err
         return 0, "", ""
 
     # ── 断言帮手 ──
@@ -740,6 +742,78 @@ check(result.metrics.get("restored_carrier") == "DORMANT",
 check(not any("没能把接口恢复成 UP" in ln for ln in ctx.logs),
       "日志里没有那句假警报", [ln for ln in ctx.logs
                              if "恢复" in ln])
+
+
+section("【18】`iw scan` 报 **Device or resource busy (-16)** ⇒ 判**未测**")
+
+# ⚠️ **2026-11-16 改 (B8)**: 原来 `iw scan` **任何**非 0 退出码一律判 failed
+#   ⇒ `iw: Device or resource busy (-16)`(有人正占着这块射频, 多半是
+#   NetworkManager)⇒ **好板被判不合格**。而这条**每轮都走** ⇒ 每次都误杀。
+#   ⇒ 按这一项自己已有的规矩(「我们动过它吗」): NM 托管 / busy / 超时 ⇒
+#     **skipped**(这一项没测成, 整轮 partial ⇒ 不放行, 但不冤枉好板子)。
+board = FakeBoard(radio_connected=False, nm_type="wifi", scan_rc=-16,
+                  scan_out="",
+                  scan_err="command failed: Device or resource busy (-16)\n")
+with patched(board, carrier=False):
+    result, ctx = asyncio.run(run_item(board))
+
+check(result.status == "skipped",
+      "判 skipped —— 有人占着射频 ≠ 板子不合格", result.status)
+check(result.metrics.get("skipped_reason") == "scan_busy",
+      "跳过原因码单开一格", result.metrics.get("skipped_reason"))
+check("没测成" in (result.error or ""),
+      "原因第一句就讲「这一项没测成」", result.error)
+check("Device or resource busy" in (result.error or ""),
+      "原因里带出 iw 的原话", result.error)
+check(result.metrics.get("step_failed") is None,
+      "**没有**记「第 4 步失败」(那是不合格的说法)",
+      result.metrics.get("step_failed"))
+
+
+section("【19】`iw scan` **超时** ⇒ 也是判未测(不是 failed)")
+
+board = FakeBoard(radio_connected=False, scan_rc=124, scan_out="",
+                  scan_err="command terminated\n")
+with patched(board, carrier=False):
+    result, ctx = asyncio.run(run_item(board))
+
+check(result.status == "skipped", "判 skipped —— 超时没测成", result.status)
+check(result.metrics.get("skipped_reason") == "scan_timeout",
+      "跳过原因码单开一格", result.metrics.get("skipped_reason"))
+check("超时" in (result.error or ""), "原因里说清是超时", result.error)
+
+
+section("【20】NM 托管的接口 + 扫描失败 ⇒ 判未测(归因写在纸上)")
+
+board = FakeBoard(radio_connected=False, nm_type="wifi", scan_rc=1,
+                  scan_out="",
+                  scan_err="command failed: No such device (-19)\n")
+with patched(board, carrier=False):
+    result, ctx = asyncio.run(run_item(board))
+
+check(result.status == "skipped",
+      "判 skipped —— NM 托管的接口, 扫描失败多半不是板子的锅", result.status)
+check(result.metrics.get("skipped_reason") == "nm_managed_scan",
+      "跳过原因码单开一格", result.metrics.get("skipped_reason"))
+check("NetworkManager" in (result.error or ""),
+      "原因里点名了 NetworkManager", result.error)
+
+
+section("【21】扫描失败**不是**上面那几种 ⇒ 仍然是 failed(真·驱动问题)")
+
+board = FakeBoard(radio_connected=False, scan_rc=1,
+                  scan_out="",
+                  scan_err="command failed: Operation not supported (-95)\n")
+with patched(board, carrier=False):
+    result, ctx = asyncio.run(run_item(board))
+
+check(result.status == "failed",
+      "驱动真报错 ⇒ 仍然判 failed(口径只放松了「不是板子的锅」那几种)",
+      result.status)
+check(result.metrics.get("step_failed") == 4,
+      "指出是第 4 步(扫描)", result.metrics.get("step_failed"))
+check("Operation not supported" in (result.error or ""),
+      "原因里带出 iw 的原话", result.error)
 
 
 print("\n" + ("全部通过" if not FAILS else f"有失败项 ({len(FAILS)})"))

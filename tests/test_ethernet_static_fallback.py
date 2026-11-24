@@ -218,6 +218,40 @@ def main():
     check(f("192.168.1.50/24", "192.168.16.256") == "192.168.1.50/24",
           "网关不是合法 IPv4 ⇒ 不动")
 
+    # ─────────────────────────────────────────────────────────────
+    section("【4】静态兜底 + 三级 ping 全败 ⇒ 判 **skipped**(不是 failed)")
+    #
+    # ⚠️ **2026-11-16 改 (B7)**: 原来这里判 failed「设备网络栈/二层异常,
+    #   无兜底」⇒ **冤枉好板子**。为什么判不了:
+    #   ① 静态兜底**只加地址、不设路由** ⇒ ping 公网/DNS 本来就发不出去
+    #      ⇒ 三级全败是**必然**, 不是板子的毛病;
+    #   ② 网关取不到时地址回落到配置里写死的 192.168.1.50/24 ⇒ 跟工位
+    #      网段压根不搭界 ⇒ 一格都发不出去(本文件开头就写着这句话)。
+    #   ⇒ 跟 DHCP 那条一个口径: 判 skipped(没测成 ⇒ 整轮 partial ⇒ 不放行,
+    #     但**不把好板子送去返修**)。
+    res6, r6, ctx6 = asyncio.run(_one(cfg, None))          # DHCP 失败 + ping 全败
+    check(res6 is not None, "这一项跑完了", res6)
+    check(res6.status == "skipped",
+          "判 skipped —— 兜底方式本身的毛病 ≠ 板子不合格", res6.status)
+    check(res6.metrics.get("skipped_reason") == "static_no_egress",
+          "跳过原因码单开一格", res6.metrics.get("skipped_reason"))
+    check("没测成" in (res6.error or ""),
+          "原因第一句就讲「这一项没测成」", res6.error)
+    check("不等于板子不合格" in (res6.error or ""),
+          "原因里说清不是板子的锅", res6.error)
+    check(res6.metrics.get("ip_mode") == "static",
+          "指标里记着走的是静态兜底", res6.metrics.get("ip_mode"))
+
+    section("【5】DHCP 成功 + 三级 ping 全败 ⇒ 仍然是 skipped(口径没变)")
+    res7, r7, _ = asyncio.run(_one(cfg, None, dhcp_rc=0))   # DHCP 成功 + ping 全败
+    check(res7.status == "skipped", "判 skipped(老口径没动)", res7.status)
+    check(res7.metrics.get("skipped_reason") == "no_egress",
+          "跳过原因码还是 no_egress", res7.metrics.get("skipped_reason"))
+
+    section("【6】ping 通 ⇒ 判 passed(静态兜底也不许改结论)")
+    res8, r8, _ = asyncio.run(_one(cfg, None, ping_rc=0))   # ping 通
+    check(res8.status == "passed", "判 passed", res8.status)
+
     print("\n" + ("全部通过" if not FAILS else f"有失败项 ({len(FAILS)})"))
     for x in FAILS:
         print("  ✗ " + x)

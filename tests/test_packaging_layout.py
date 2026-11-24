@@ -391,6 +391,62 @@ else:
     for bad in ["history.db", ".pdf", "__pycache__", "probe_rp_gpio_write"]:
         check(bad not in listing, f"包里没有 {bad}")
 
+# ══════════════════════ ⑧ 「删除应用」按钮 (只有 deb 版) ══════════════════════
+section("⑧ 「删除应用」按钮 (只有 deb 版有, 2026-11-13)")
+
+UNINSTALL = read("scripts/uninstall.sh")
+DESKTOP = read("deb/aging-test.desktop")
+CLEANUP_PY = read("server/cleanup.py")
+
+# ── 脚本本身 ──
+check(UNINSTALL.strip() != "", "scripts/uninstall.sh 不是空文件")
+check(UNINSTALL.startswith("#!"), "scripts/uninstall.sh 有 shebang")
+r = subprocess.run(["bash", "-n", str(REPO / "scripts" / "uninstall.sh")],
+                   capture_output=True, text=True, timeout=60)
+check(r.returncode == 0, "scripts/uninstall.sh 语法通过", r.stderr)
+check("uninstall.sh" in BUILD, "build_deb.sh 的脚本白名单里有 uninstall.sh")
+check("usr/lib/aging-test/scripts/uninstall.sh" in VERIFY,
+      "verify_deb.sh 的必入清单里有它")
+
+# ── 装到**包外面** (purge 之后还得活着做完收尾) ──
+check('/usr/local/sbin/aging-test-uninstall' in POSTINST,
+      "postinst 把它装到 /usr/local/sbin (包外面 ⇒ purge 不会带走)")
+check("install -m 0755" in POSTINST and "uninstall.sh" in POSTINST,
+      "装的时候是 0755")
+check("chown root:root" in POSTINST, "装完归 root (工人改不了)")
+# ⚠️ **本包不许自己发提权** —— 产线的 sudoers 白名单是厂里配的;
+#    包要是自己写一条 NOPASSWD, 就是在**没经人同意**的情况下开提权口子。
+#    (postinst 里那几行是**打印给人看的建议**, 不是写盘 —— 所以每一行提到
+#     /etc/sudoers.d 的都必须是 log 开头。)
+sudoers_lines = [ln for ln in POSTINST_CODE.splitlines()
+                  if "/etc/sudoers.d" in ln]
+check(len(sudoers_lines) > 0, "postinst 里确实提到了那条 sudoers 建议")
+check(all(ln.strip().startswith(("log ", "warn ", "echo "))
+          for ln in sudoers_lines),
+      "⚠️ postinst 只**打印**那条 sudoers 建议, 不写盘",
+      "\n".join(sudoers_lines))
+check(not re.search(r"(tee|install\s+-m|>>?)\s*[^\n]*?/etc/sudoers\.d[^\n]*$",
+                    POSTINST_CODE),
+      "⚠️ postinst 代码里没有把 sudoers 规则写盘的语句")
+
+# ── 桌面图标上的右键菜单(界面上找不到时的另一条路) ──
+check("Actions=Uninstall;" in DESKTOP, "桌面图标有「卸载」这一项右键菜单")
+check("Exec=sudo -n /usr/local/sbin/aging-test-uninstall" in DESKTOP,
+      "右键菜单调的是那个脚本")
+check("Terminal=true" in DESKTOP,
+      "⚠️ 右键菜单开终端 —— 脚本要问一句「按一下 y」才动手(2026-11-13 起不用打字)")
+
+# ── 界面上的按钮: **只有 deb 版** ──
+check('DEB_PREFIX = "/usr/lib/aging-test"' in CLEANUP_PY,
+      "判据是「装成 deb 了」(代码根 == /usr/lib/aging-test)")
+check("usb_mode" in CLEANUP_PY,
+      "判据里先把 U 盘版排除掉(U 盘版的「应用」就是那根盘)")
+check("confirm is not True" in CLEANUP_PY,
+      "有确认这一说(弹窗上的「确认删除」按钮带来的布尔量)")
+check("CONFIRM_PHRASE" not in CLEANUP_PY,
+      "⚠️ 没有「要人手打的确认词」那一套(2026-11-13 用户: 不用额外输入文字)")
+check("report" in CLEANUP_PY.lower(), "计划里点名了报告要留下")
+
 # ══════════════════════ 汇总 ══════════════════════
 print(f"\n{'=' * 60}")
 if FAIL:

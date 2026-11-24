@@ -40,6 +40,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -61,11 +62,44 @@ ANCHOR_VERSION = 1
 #: `fake-hwclock` 的路径 —— 板子用它**存/取**时间(见 `save_hwclock`)。
 FAKE_HWCLOCK = "/sbin/fake-hwclock"
 
+#: NTP 查询用的工具 —— `ntpdate -q` **只问不改**, 不需要 root。
+#:
+#: 为什么用 `ntpdate` 而不是 `chronyc`/`ntpq`: `ntpdate` 在 Ubuntu 20.04
+#: 出货镜像里**自带**(`/sbin/ntpdate`), 而 `chronyc` 默认没装 ⇒ 用它才
+#: 不必往产线镜像里塞新东西。
+NTPDATE = "/sbin/ntpdate"
+
+#: NTP 服务器的配置文件 —— 从里面读 `pool` / `server` 行。
+NTP_CONF = "/etc/ntp.conf"
+
+#: 校**系统时钟**用的 helper(root 拥有, 靠一条 sudoers 规则调用)。
+#:
+#: ⚠️ **这个文件由 postinst 装到包外面**(跟「删除应用」那个卸载脚本一个
+#:    道理)—— 它得能被单独调用, 又不能是工人能改的(root:root 0755)。
+#:    sudoers 那条规则**不由本包自动发**(发提权是厂里的事), 没放行时
+#:    这一步只是「没校成」, 不影响任何结论。
+CLOCK_SYNC_HELPER = "/usr/local/sbin/aging-test-clock-sync"
+
+#: `ntpdate -q` 输出里要抓的那一段:
+#:   `server 1.2.3.4, stratum 2, offset -0.002145, delay 0.03245`
+_NTP_OFFSET_RE = re.compile(
+    r"offset\s+(-?\d+(?:\.\d+)?)\s*,\s*delay\s+(\d+(?:\.\d+)?)")
+
+#: **体检结果的保鲜期**(秒) —— 刚体检过就不重复问 NTP。
+#:
+#: 成功 ⇒ 300 秒(5 分钟): 网络通了之后, 5 分钟内下一轮就会重新校。
+#: 失败 ⇒ 60 秒: 没网的时候别每轮都去等一遍超时(那会让工人以为「点了没反应」)。
+PREFLIGHT_TTL_OK = 300.0
+PREFLIGHT_TTL_FAIL = 60.0
+
+#: 体检结果缓存(模块级) —— 上一次体检的时间和结果。
+_preflight_cache: dict = {"at": 0.0, "result": None}
+
 # ──────────────────── 模块状态 ────────────────────
 #
 # 「服务级别」的状态 —— **一次开机一份**。板子重启 = 服务重启 = 重新判定,
 # 所以「这一轮跑的时候时钟歪没歪」这个结论, 天然就是开机级别的。
-_mode = "wall"           # "wall"(系统时钟可信) | "estimated"(推算)
+_mode = "wall"           # "wall"(系统时钟可信) | "estimated"(推算) | "synced"(按权威时间对齐)
 _last_observed = 0.0     # 见过/产出过的**最大**墙钟 —— 永不回退
 _ref_wall = 0.0          # 判定为「倒退」那一刻的参考墙钟
 _ref_mono = 0.0          # 判定那一刻的单调钟
@@ -238,7 +272,11 @@ def now() -> float:
     global _last_observed
     if not _initialized:
         init()
-    if _mode == "estimated":
+    if _mode in ("estimated", "synced"):
+        # 「推算值」和「按 NTP 对齐过的值」**都不看系统时钟** ——
+        # 时间线 = 锚点 + 单调钟增量 ⇒ **系统时钟中途怎么跳都不影响**。
+        # (2026-11-18: 工人反馈「测试中途连上网同步时间, 记录的时间就乱了」
+        #  —— 根因就是这里在 "wall" 模式下直接照抄系统时钟。)
         val = _ref_wall + (time.monotonic() - _ref_mono)
     else:
         raw = time.time()
@@ -373,6 +411,288 @@ def note_wall_clock(ts: float) -> bool:
     return True
 
 
+# ==================== 认下「权威时间」 ====================
+def calibrate(ts: float) -> bool:
+    """把一个**权威**的墙钟(比如 NTP 问出来的)认下来 —— **方向不限**。
+
+    **跟 `note_wall_clock()` 的区别**(两个都留着, 各管一路):
+      · `note_wall_clock()` 只接受**往前**的时间 —— 它喂的是「有人手工
+        校过的时间」, 方向不对就说明那还是歪的 ⇒ 拒收;
+      · `calibrate()` 接受**任何方向** —— 它认的是 NTP 的**权威值**:
+        系统时钟比它快 51 天, 也是**它对**。
+
+    认下之后模式变成 `synced`:
+      · 时间线 = 权威时间 + 单调钟增量 ⇒ **系统时钟再怎么跳都不影响**
+        (这条正对着「测试中途 NTP 把时钟拨了一下, 记录的时间就乱了」);
+      · 报告**不打**「推算值」黄条 —— 这个时间是被核对过的, 不是猜的。
+    """
+    global _mode, _last_observed, _ref_wall, _ref_mono, _skew_sec, _initialized
+    try:
+        ts = float(ts)
+    except (TypeError, ValueError):
+        return False
+    if ts <= 0:
+        return False
+    _mode = "synced"
+    _last_observed = ts
+    _ref_wall = ts
+    _ref_mono = time.monotonic()
+    _skew_sec = 0.0
+    # ⚠️ **认下真时间 = 这个模块已经判定过了** —— 必须把 `_initialized`
+    #   置上。否则 `now()` 会因为「还没判定过」去调 `init()`, 而 `init()`
+    #   会**按锚点重新判一遍** ⇒ 把刚认下的 `synced` 模式又改回 `wall`
+    #   ⇒ 认下的真时间白认(系统时钟再跳一下就又乱了)。
+    _initialized = True
+    # ⚠️ 显式写 `ts` —— 跟 `note_wall_clock()` 同理: 不能走 `save_anchor()`
+    #    默认那条路(它算「此刻」⇒ 拿**歪着的**系统时钟去写锚点 ⇒
+    #    锚点里存的是歪值 ⇒ 下次开机又倒推回去)。
+    save_anchor(cur=ts)
+    return True
+
+
+# ==================== 开跑前: 时钟体检 + 校正 ====================
+def ntp_servers(conf_path: Optional[str] = None, limit: int = 4) -> list:
+    """从 `ntp.conf` 里读 NTP 服务器 —— **只读配置, 不联网**。"""
+    path = conf_path or NTP_CONF
+    out: list = []
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        # 只认 `pool` / `server` 两行 —— 别的行(`driftfile` / `restrict`…)
+        # 不是服务器, 拿它去问 NTP 只是白等超时。
+        if parts[0] in ("pool", "server") and len(parts) >= 2:
+            host = parts[1]
+            if host and host not in out:
+                out.append(host)
+            if len(out) >= limit:
+                break
+    return out
+
+
+async def ntp_offset(server: str, timeout: float = 3.0) -> Optional[float]:
+    """问一个 NTP 服务器「你比我快/慢多少秒」—— **只读查询**。
+
+    返回 offset(秒; 正数 = 服务器比我快) 或 None(问不到)。
+
+    ⚠️ **只读**: 用的是 `ntpdate -q` —— 它只打印偏差, **不改系统时钟**,
+       也不需要 root ⇒ 产线没网时这条命令只是失败, 没有任何副作用。
+    """
+    exe = find_tool("ntpdate") or NTPDATE
+    if not exe or not os.path.exists(exe):
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe, "-q", server,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except Exception:
+        return None
+    try:
+        rc = proc.returncode
+    except Exception:
+        rc = 1
+    if rc != 0:
+        return None
+    text = (out or b"").decode("utf-8", errors="replace")
+    best = None
+    for line in text.splitlines():
+        m = _NTP_OFFSET_RE.search(line)
+        if not m:
+            continue
+        off = float(m.group(1))
+        delay = float(m.group(2))
+        # 延迟最小的那个最可信(同一台服务器可能有多条应答)。
+        if best is None or delay < best[1]:
+            best = (off, delay)
+    return None if best is None else best[0]
+
+
+async def sync_system_clock(server: str, timeout: float = 20.0) -> str:
+    """**把系统时钟本身**也校过来 —— 走 root 拥有的 helper。
+
+    返回: "synced" / "failed" / "unavailable"。
+
+    ⚠️ **为什么需要这一步**(别以为有了「权威时间线」就够了):
+      GNU `timeout` 走的是 **CLOCK_REALTIME**(墙钟)—— 墙钟往前拨,
+      `timeout` 就**提前**到点 ⇒ 那一项只跑了几秒就被掐断, 而旧代码把
+      那当成「跑满挂钟」(预期行为)⇒ **静默的假通过**(§9.3 点名的危险
+      失效模式)。⇒ 光有自己的时间线**救不了 `timeout`** ⇒ 系统时钟本身
+      得准。
+
+    ⚠️ **没装 helper / sudoers 没放行 ⇒ 只是「没校成」**:
+      返回 "unavailable", 什么都不改, 也不报错 —— 产线十有八九没这条
+      提权, 但**没有它照样能测**(时间线那一层兜着)。
+    """
+    helper = Path(CLOCK_SYNC_HELPER)
+    if not helper.is_file():
+        return "unavailable"
+    if find_tool("sudo") is None:
+        return "unavailable"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "sudo", "-n", str(helper), server,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL)
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+        return "synced" if proc.returncode == 0 else "failed"
+    except Exception:
+        return "failed"
+
+
+async def preflight(timeout: float = 3.0, force: bool = False) -> dict:
+    """**开跑前**的「时钟体检 + 校正」(2026-11-18 新增)。
+
+    做三件事:
+      ① 问 NTP 问出「我比真时间差多少」(只读, `ntpdate -q`);
+      ② 问到 ⇒ 把权威时间 `calibrate()` 进来 ⇒ 我们的时间线从此不看
+         系统时钟 ⇒ **中途再被 NTP 拨一下也不影响记录**;
+      ③ 有 root helper ⇒ **连系统时钟一起校**(救 `timeout` 那个坑)。
+
+    返回:
+        {
+          "ntp": {"ok": bool, "offset": float, "server": str, "detail": str},
+          "calibrated": bool,     # 时间线是不是已经按权威时间对齐
+          "system_clock": str,    # synced / failed / unavailable
+          "note": str,            # 给界面/日志的一句话(**中性**, 不吓人)
+        }
+
+    ⚠️ **没网不许失败**: 产线十有八九没外网 ⇒ 这一步只是「没校成」,
+       后面照样跑测试(时间按板子自己的时钟算, 轮内一致性由 `Timeline` 兜底)。
+
+    ⚠️ **有保鲜期**: 刚体检过就别重复问(问 NTP 要等超时)⇒ 成功的
+       结果放 5 分钟, 失败的结果放 1 分钟(网络刚通就能很快重试)。
+    """
+    now_mono = time.monotonic()
+    cached = _preflight_cache.get("result")
+    if not force and cached:
+        age = now_mono - float(_preflight_cache.get("at") or 0.0)
+        ttl = PREFLIGHT_TTL_OK if cached.get("ntp", {}).get("ok") \
+            else PREFLIGHT_TTL_FAIL
+        if age < ttl:
+            return dict(cached)
+
+    res = {
+        "ntp": {"ok": False, "offset": 0.0, "server": "", "detail": "没查"},
+        "calibrated": False,
+        "system_clock": "unavailable",
+        "note": "",
+    }
+    servers = ntp_servers()
+    if not servers:
+        res["ntp"]["detail"] = "这台板子上没有 NTP 服务器配置"
+        res["note"] = "没找到 NTP 配置 —— 时间按板子自己的时钟算"
+    else:
+        best = None
+        for srv in servers:
+            off = await ntp_offset(srv, timeout=timeout)
+            if off is None:
+                continue
+            if best is None or abs(off) < abs(best[1]):
+                best = (srv, off)
+            if abs(off) < 1.0:
+                break          # 够准了, 不用挨个问
+        if best is None:
+            res["ntp"]["detail"] = "问不到 NTP(没网 / 出不去)"
+            res["note"] = "没连上 NTP —— 时间按板子自己的时钟算"
+        else:
+            srv, off = best
+            res["ntp"] = {"ok": True, "offset": round(off, 4), "server": srv,
+                          "detail": "问到了"}
+            res["calibrated"] = calibrate(time.time() + off)
+            res["system_clock"] = await sync_system_clock(srv)
+            if res["system_clock"] == "synced":
+                res["note"] = f"已按 NTP 对齐(偏差 {off:+.2f} 秒), 系统时钟也校过了"
+            elif res["calibrated"]:
+                res["note"] = f"已按 NTP 对齐(偏差 {off:+.2f} 秒)"
+            else:
+                res["note"] = f"问到 NTP(偏差 {off:+.2f} 秒), 但没能对齐"
+    _preflight_cache["at"] = now_mono
+    _preflight_cache["result"] = dict(res)
+    return res
+
+
+# ==================== 轮内时间线 ====================
+class Timeline:
+    """**一轮测试的时间线** —— 起跑锚点 + 单调钟增量。
+
+    **为什么要有它**(2026-11-18 工人反馈):
+        「测试中途连上网络同步时间, 时间差距就会很大, 记录的时间跟实际不符」
+
+    病根: 轮次/逐项的时间戳都取自**系统时钟**(墙钟)。中途 NTP 把系统
+    时钟往前拨 ⇒ 那一轮的「结束 − 开始」凭空多了几天 ⇒ 报告上的总耗时
+    是假的、归档顺序也乱了。
+
+    ⇒ 这条时间线**不看系统时钟**: 起跑那一刻锚一次(用当时的可信墙钟),
+    之后**一律用单调钟往前推** ⇒ 墙钟中途怎么跳都不影响轮内。
+
+    墙钟跳变**照记不误**(用户定的口径: **不平移, 只记一笔**)—— 跳了
+    就记一笔, 报告上写一句**中性**的话; 但**绝不平移时间线**
+    (平移 = 悄悄改数据, 比跳变更难查)。
+
+    用法::
+
+        tl = Timeline()             # 起跑锚点
+        ts = tl.at()                # 这一轮语境下的「现在」
+        tl.check()                  # 看系统时钟跳没跳(记一笔)
+        tl.jumps                    # 跳变清单(给报告/日志)
+    """
+
+    def __init__(self, base: Optional[float] = None) -> None:
+        # 起跑锚点 —— 默认取「此刻最可信的墙钟」(clock.now())。
+        self._base = float(base) if base is not None else now()
+        self._mono0 = time.monotonic()
+        # 「上一次核对墙钟」的两个读数 —— 跳变就是拿它们对账对出来的。
+        self._wall_check = time.time()
+        self._mono_check = self._mono0
+        #: 跳变清单 —— `{"at": 本轮时间线上的时刻, "delta": 跳了多少秒}`
+        self.jumps: list = []
+
+    def at(self) -> float:
+        """这一轮语境下的「现在」= 起跑锚点 + 单调钟增量。"""
+        return self._base + (time.monotonic() - self._mono0)
+
+    @property
+    def elapsed(self) -> float:
+        """这一轮已经跑了多少秒 —— **单调钟**, 墙钟跳变算不出负数。"""
+        return time.monotonic() - self._mono0
+
+    def check(self) -> Optional[dict]:
+        """核一次系统时钟有没有跳 —— **记一笔, 不平移**。
+
+        返回这一笔(没跳就 None)。判据跟 `Duration.wall_jump` 同一个门槛
+        (`WALL_JUMP_TOLERANCE_SEC`): 墙钟比单调钟多走/少走超过这个数,
+        才算「跳了」(NTP 的微调/闰秒那种零点几秒不算)。
+        """
+        mono = time.monotonic()
+        wall = time.time()
+        d_mono = mono - self._mono_check
+        d_wall = wall - self._wall_check
+        self._mono_check = mono
+        self._wall_check = wall
+        jump = d_wall - d_mono
+        if abs(jump) <= WALL_JUMP_TOLERANCE_SEC:
+            return None
+        rec = {"at": round(self.at(), 3), "delta": round(jump, 3),
+               "direction": "前" if jump > 0 else "后"}
+        self.jumps.append(rec)
+        return rec
+
+    def summary(self) -> dict:
+        """给报告/日志用的一句话摘要(没跳过就是空串)。"""
+        if not self.jumps:
+            return ""
+        total = sum(j["delta"] for j in self.jumps)
+        direction = "前" if total > 0 else "后"
+        return (f"系统时钟在测试中途被校正了(墙钟{direction}跳了 {abs(total):.0f} 秒)"
+                f" —— 本轮的时间戳按起跑锚点推算, 不受影响")
+
+
 # ==================== 状态 ====================
 def _status_dict(now_val: float) -> dict:
     return {
@@ -437,7 +757,10 @@ def write_run_skew(run_id: int) -> Optional[Path]:
             f"{skew_text()}({int(_skew_sec)} 秒)\n"
             f"推算基准: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(_ref_wall))}"
             "(关机前最后一次记录)\n"
-            "※ 归档顺序可信(时间戳单调不减), 但**不能当准点用**。\n",
+            # ⚠️ **2026-11-16**: 这段话会**原样印在报告上**(报告是 HTML,
+            #   **不跑 markdown**) ⇒ 源码里写 `**强调**`, 纸面上就是**两颗
+            #   星号** ⇒ 这里直接写成不带星号的版本。
+            "※ 归档顺序可信(时间戳单调不减), 但不能当准点用。\n",
             encoding="utf-8")
         return p
     except Exception:
@@ -482,8 +805,9 @@ def read_run_skew(run_id: int) -> str:
         return text
     # 文件在, 但内容是空的 ⇒ 这一轮**确实写过**旁挂文件 ⇒ 时间戳是推算值
     # ⇒ 横幅必须还在(细节丢了就说细节丢了, 不许连结论一起丢)
+    # ⚠️ 同上: 这句话也会印在报告上 ⇒ 不带星号。
     return ("本轮时间戳是推算值 —— 但旁挂文件内容是空的(写入时中断), "
-            "推算细节已丢失; 归档顺序可信, 但**不能当准点用**。")
+            "推算细节已丢失; 归档顺序可信, 但不能当准点用。")
 
 
 # ==================== A1: 让板子自己把时间存下来 ====================

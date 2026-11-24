@@ -33,7 +33,8 @@ from .base import (
     TestCase, TestContext, TestResult, register, OPERATOR_WAIT_SHORT_SEC,
 )
 from ._tools import (find_tool, with_sudo, kill_proc, sudo_hint_if_unavailable,
-                     deps_fix_hint, tool_missing_reason, tool_exit_reason)
+                     deps_fix_hint, tool_missing_reason, tool_exit_reason,
+                     timeout_sec)
 
 # §11.3: 用精确正则而非 substring 模糊匹配 —— 宽松 in 匹配会被无关文本骗到
 _RE_LINK = re.compile(r"^\s*Link detected:\s*(yes|no)\s*$", re.MULTILINE)
@@ -275,9 +276,15 @@ class EthTest(TestCase):
         ping_gateway = eth_cfg.get("ping_gateway", "auto")
         ping_dns = eth_cfg.get("ping_dns", "223.5.5.5")
         ping_target = eth_cfg.get("ping_target", "www.baidu.com")
-        ping_count = int(eth_cfg.get("ping_count", 6))
-        ping_timeout = int(eth_cfg.get("ping_timeout_sec", 2))
-        dhcp_timeout = float(eth_cfg.get("dhcp_timeout_sec", 10))
+        ping_count = max(1, int(eth_cfg.get("ping_count", 6) or 6))
+        # ⚠️ 2026-11-16 复查 (F): **超时不许直接 `int()`** ——
+        #   `int(0.5)` = 0 ⇒ `ping -W 0` = **永远等下去**(ping 的 -W 0 就是
+        #   不超时)⇒ 这一项会**挂住整轮测试**(等 ping_count × 0 秒之后
+        #   那个 "+5" 也算不出来)⇒ 工人看到界面卡住, 只能拔盘。
+        #   ⇒ 取整 + **下限 1 秒**(ping 的 -W 只认整数秒), 非法值回落默认。
+        ping_timeout = timeout_sec(eth_cfg.get("ping_timeout_sec", 2), 2, lo=1)
+        # ⚠️ 同一个坑(dhcp 这一步): 超时 0 = 「永远等下去」⇒ 整轮卡死。
+        dhcp_timeout = timeout_sec(eth_cfg.get("dhcp_timeout_sec", 10), 10, lo=1)
         static_ip = eth_cfg.get("static_ip", "192.168.1.50/24")
 
         # ── 工具预检 (§11.1 find_tool; §11.2 命令级 sudo) ──
@@ -516,14 +523,30 @@ class EthTest(TestCase):
             )
             await ctx.on_log(f"[网口] ⏭ {result.error}")
         else:
-            # 静态 IP 配上了仍 ping 不通网关 → 真设备问题, 无兜底
-            result.status = "failed"
+            # ── 静态兜底 + 三级 ping 全败 ⇒ **判不了**, 不判 failed ──
+            #
+            # ⚠️ **2026-11-16 改 (B7)**: 原来这里判 failed「设备网络栈/二层
+            #   异常, 无兜底」⇒ **冤枉好板子**。为什么判不了:
+            #   ① 静态兜底**只加地址、不设路由** ⇒ ping 公网/DNS 本来就发不
+            #      出去(网关那一级在静态模式下通常压根没有目标)⇒ 三级全败是
+            #      **必然**, 不是板子的毛病;
+            #   ② 兜底地址是按「默认网关所在网段」推的 ⇒ **网关取不到时只能
+            #      回落配置里写死的 192.168.1.50/24** ⇒ 跟工位网段压根不搭界
+            #      ⇒ 一格都发不出去(代码注释自己写着「冤枉好板子」)。
+            #   ⇒ 这两条都是**工位/环境**的问题 ⇒ 跟上面 DHCP 那条一个口径:
+            #     判 skipped(这一项没测成, 整轮变 partial ⇒ 不放行, 但**不把
+            #     好板子送去返修**)。§6.6: failed 只留给能明确归因到设备的情况。
+            result.status = "skipped"
+            result.metrics["skipped_reason"] = "static_no_egress"
             result.error = (
-                f"静态 IP 兜底 ({ip_addr}) 已配上, 但三级 ping 全败 —— "
-                f"静态 IP 下连默认网关都 ping 不通, 判定为设备网络栈/二层异常, 无兜底。"
-                f"最后一级 {ping_target}: {last.get('recv', 0)}/{last.get('sent', 0)} 收到"
+                f"这一项**没测成** —— 静态兜底 ({ip_addr}) 已配上, 但三级 ping 全败"
+                f"(最后一级 {ping_target}: {last.get('recv', 0)}/{last.get('sent', 0)} 收到)。"
+                f"静态兜底**只加地址、不设路由**, 网关取不到时还会回落到跟工位网段"
+                f"不搭界的地址 ⇒ 这一格发不出去是**兜底方式本身**的毛病, "
+                f"**判不了这块板子的网络栈(不等于板子不合格)**。"
+                f"下一步: 让工位的 DHCP 服务器正常(这一项就能真测了), 或者重测。"
             )
-            await ctx.on_log(f"[网口] ❌ {result.error}")
+            await ctx.on_log(f"[网口] ⏭ {result.error}")
         await ctx.on_progress(100, "完成")
         return result
 

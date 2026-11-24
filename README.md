@@ -14,7 +14,7 @@
 - 📊 **实时进度** —— WebSocket 推送温度、进度、日志
 - ⏱️ **本轮总耗时** —— 顶栏右上角读秒 (**整轮一个数**, 换项不归零, 刷新页面接着走); 报告里**总耗时 + 每一项的单项耗时**都印出来, 屏幕上的数跟纸上的是同一个; **这一轮被重测过**时, 报告头那三行(开始/结束/总耗时)**原值保留**, 重测的那三项**接在后面**另起一行(不累加) (§7.8)
 - 📄 **自动出报告** —— pass/fail 逐项 + 历史可查, 5s 静默
-- 🔂 **失败/跳过/没跑到重测** —— 只重跑 failed/error/**skipped**/**stopped** 项 (mini-run 模式; 跳过、没跑到都是「没测成」, 补上料/环境之后就该能再测); 总结页和历史记录两个入口是同一个功能, 通过后**合并回原来那一轮**并更新那一份报告; 重测那一轮的日志在报告里**另起一节**印在「日志附录」后面, 首测的原始日志一个字不动; **重测没测成时首测那条结论原样保留** —— 「结论只能被结论替换」, 坏板子不会被洗成「通过」放行 (§7.7 / §7.7.2); **点名的项一定真的跑** —— 父轮配置里没有它 / 写着没勾选也一样跑, 不会静默地什么都不做
+- 🔂 **失败/跳过/没跑到重测** —— 只重跑 failed/error/**skipped**/**stopped** 项 (mini-run 模式; 跳过、没跑到都是「没测成」, 补上料/环境之后就该能再测); ⚠️ **只有刚跑完的这一轮能补测** —— **历史记录里那个补测入口撤了**(2026-11-23), 后端也把路堵上(更早的轮次一律拒绝); ⚠️ **历史界面任何情况下都只提供「重跑整轮」** —— 详情里那个「🔁 重新测试这一轮(全测)」把**那一轮当初要跑的那几项全勾上**(原来已经过了的那几项也勾上)**并把那一轮的旋钮值(CPU 核数 / 时长 / 次数)也填回去**(不按现在的默认值跑 ⇒ 否则一轮在 8 核/300 秒下失败的板子, 用 4 核/60 秒「重跑」就通过 ⇒ 假通过)回配置页, 工人点「开始测试」就**整轮重跑** —— **不许**在历史页上只测异常项(2026-11-23 用户定的); ⚠️ **老记录也算得出「那一轮要跑哪几项」**(没有 enabled 旗标时按「实际跑过」算, 跟库里的口径一致)⇒ 那个入口对老记录也管用; ⚠️ 它**不更新**他点的那条记录, 而是**新开一轮**(界面上写明了); 通过后**合并回原来那一轮**并更新那一份报告; 重测那一轮的日志在报告里**另起一节**印在「日志附录」后面, 首测的原始日志一个字不动; **重测没测成时首测那条结论原样保留** —— 「结论只能被结论替换」, 坏板子不会被洗成「通过」放行 (§7.7 / §7.7.2); **点名的项一定真的跑** —— 父轮配置里没有它 / 写着没勾选也一样跑, 不会静默地什么都不做; ⚠️ **板子断电 / 被维修过 ⇒ 这一轮作废 ⇒ 必须重跑整轮(全测)** —— 补测只跑没测成的那几项, 原来「过了」的那几项**不会再跑一遍** ⇒ 只补测 = **拿修之前的结论冒充修之后的结论** ⇒ 放行一块状态未知的板子; 判据 = **开机 ID**(`/proc/sys/kernel/random/boot_id`, 跟墙钟无关 —— 这台板子的时钟会倒退几十天)⇒ **整轮**和**补测**两条路都归这道闸管: 板子重启过 ⇒ 下一轮**必须把上一轮要跑的那几项全勾上**, 少勾一项就**不开跑**(界面会把缺的项直接替你勾上); ⚠️ **判据只认「重启过」** —— **没断电的维修**(不关机就换卡/拔网线)机器上看不出来 ⇒ **修过就重跑整轮**只能靠人 (§7.7.5 / §7.7.7); ⚠️ **判不出来也拦** —— **老记录**(闸门上线之前跑的, 没有开机 ID)⇒ 判不出环境有没有变过 ⇒ **两条路都拦**(补测 + 开新一轮), 要重跑整轮(⚠️ **2026-11-24 改的**: 原先整轮那道闸对老记录是放行的 ⇒ 升级后第一段时间形同虚设 ⇒ 修过的板子能被放行); 但 **「开机 ID 读不到」是另一回事**(那块板子 `/proc` 的毛病)⇒ 放行, 不冤枉人; 「查不到最近跑的那一轮」(历史库读不出来)⇒ **拦住补测**(认错轮次 = 改了一条归档记录的结论)⇒ 重跑整轮 (§7.7.8.2)
 - 💾 **SQLite 存历史** —— 每次测试都有记录
 - 🪄 **报告自动存 U 盘** —— 测完**自动**把那份 PDF 拷到 U 盘的 `AGING-REPORTS/`(文件名跟板子上 `reports/pdf/` 里的**一模一样**), 同目录再写一份 `INDEX.csv`(带 BOM, Excel 双击能开); **没插盘 / 拷不进去只提示一句, 绝不阻断测试结论** —— 报告是附加产物, 附加产物出问题不许改写测试结果 (§8.2.3)
 - 💾 **U 盘版应用(设备上零安装)** —— 整个工具(代码 / 历史库 / 报告 / 随包工具)装在一根 U 盘上跑, **插上盘就能用, 拔掉盘设备上什么都不剩**; **功能跟装在设备上一样**(11 项一个不少, 判据一个字不改)—— 差异全在 U 盘那一侧: 随包工具用 wrapper 把「那 10 个运行时库」和 glmark2 的场景数据指过去, **应用代码一行没改**; 报告落在**应用自己那根盘**上(插两根盘也不会拷错)。**前提**: ext4 U 盘 + 镜像在同款板子上打 (§4.1.1 / `docs/部署方式对比.md` §13)
@@ -83,16 +83,23 @@ bash start.sh
 
 打一个 deb 装到目标板子上, **装完解包就能用, 不需要联网**:
 
+> **版本号跟着 `deb/control` 走** —— 下面命令里的 `<版本>` 指 `deb/control` 里的 `Version`
+> (当前 `1.0.1`)。**版本号该跟着代码走**: 代码改了就把 `Version` 往上抬一位,
+> 别拿旧版本号重打一个内容不同的包 —— 那样产线上分不清手上那个包是哪一版。
+
 ```bash
-bash scripts/build_deb.sh           # → dist/aging-test_0.1.0-1_arm64.deb
-bash scripts/verify_deb.sh dist/aging-test_0.1.0-1_arm64.deb   # 校验(打包脚本自己会跑一遍)
+bash scripts/build_deb.sh           # → dist/aging-test_<版本>_arm64.deb
+bash scripts/verify_deb.sh dist/aging-test_<版本>_arm64.deb   # 校验(打包脚本自己会跑一遍)
 ```
 
 目标板上装:
 
 ```bash
-sudo dpkg -i aging-test_0.1.0-1_arm64.deb
+sudo dpkg -i aging-test_<版本>_arm64.deb
 ```
+
+> ⚠️ **同一个版本号不许重打** —— 打包脚本会**直接拦下**(不静默覆盖 `dist/` 里已有的同名包,
+> 旧包一律保留)。要再打一个新版本, 先把 `deb/control` 的 `Version` 抬一位。
 
 装完: 代码在 `/usr/lib/aging-test/` (root 所有), 配置在 `/etc/aging-test/config.yaml`,
 数据 (历史记录 / 报告 PDF / 日志) 在 `/var/lib/aging-test/`, 桌面出现「工厂老化测试」图标。
@@ -142,6 +149,12 @@ sudo dpkg -i aging-test_0.1.0-1_arm64.deb
 - 各测试项默认值 (`defaults.*`)
 - HDMI 断开→恢复一轮 (`defaults.hdmi.replug_check`, 仓库里这份配置是**开**的): 用 `xrandr --output <口> --off` **自动关掉**这块屏、等几秒、再 `--auto` 恢复, 按基线那套逻辑判定 —— **工人全程不用动手**。⚠️ 关屏那几秒**这块屏是黑的**(属正常现象, 工具会先**提示 5 秒**: 进度条底下摆一条**显眼的大横幅**, 写着「马上要黑屏, 不用操作」, 旁边 5→4→3→2→1 倒计时); 关不掉是桌面不支持, **不判失败**; 恢复不回来才判失败 (详见 docs §6.7.3)
 - Pass 阈值 (见 `docs/需求设计.md` §10.4)
+- **报告上传到厂里的服务器** (`report.upload:`): 默认**全关**(`enabled: false` + 空地址)
+  ⇒ 没配就等于没这个功能, 界面上那块**一个字都不显示**。配好之后工人**手动点一下**
+  「☁️ 上传报告」才传(汇总页传本轮, 历史页每一轮都能单独传)⇒ **服务不会自动往厂里送**。
+  ⚠️ deb 版这份配置在 `/etc/aging-test/config.yaml`(conffile ⇒ **升级不覆盖**)
+  ⇒ 升级后地址/token 还在; ⚠️ 上传接口**默认只许本机调**(`service.allow_remote_upload`)
+  (详见 docs §8.2.6)
 
 ## 🏗️ 项目结构
 
@@ -153,17 +166,25 @@ aging-test/
 ├── requirements.txt
 ├── docs/
 │   ├── 需求设计.md              # 需求 + 设计 (合并文档)
+│   ├── 报告上传服务器设计.md    # §8.2.6 报告上传到厂里服务器的**详细设计**
 │   ├── 部署方式对比.md          # 「设备本地安装」 vs 「U 盘运行」 可行性分析 + 四方案对比
 │   ├── U盘版部署作业手册.md     # **U 盘版出货的唯一流程文档** (打镜像/烧盘/上板验收/批量多根盘 + UUID 台账)
 │   └── 项目介绍.pptx
 ├── server/
-│   ├── main.py                  # FastAPI 入口
+│   ├── main.py                  # FastAPI 入口 (含本机/远程来源判据 _require_source)
 │   ├── config.py                # 配置加载
-│   ├── db.py                    # SQLite 历史 (含 mini_of, error)
+│   ├── db.py                    # SQLite 历史 (含 mini_of, error; 状态判定的唯一出处 decide_run_status)
 │   ├── report.py                # PDF 报告 (中文不静默变空白; 状态结论的唯一出处)
 │   ├── runner.py                # 状态机 + WS 推送 + mini-run + 5s 静默期
+│   ├── clock.py                 # 时间基准 (锚点跟着盘走, 跨时间尺度相减的病根)
+│   ├── identity.py              # 认盘 (记设备不记路径; 文件系统 UUID 兜底)
 │   ├── storage.py               # 只读的存储识别 (USB 总线 / 根盘反查 / 挂载点最长匹配)
 │   ├── usb_export.py            # §8.2.3 报告自动存 U 盘 (拷 PDF + INDEX.csv)
+│   ├── upload.py                # §8.2.6 报告上传到服务器 (工人手动触发; 队列 + 后台重试)
+│   ├── disk_space.py            # 盘上空间提醒 (只在不够时才提醒)
+│   ├── item_marker.py           # 每轮的原始证据标记 (报告结论的复核依据)
+│   ├── boot_evidence.py         # 「板子死在哪一项上」的证据 (上次开机日志)
+│   ├── cleanup.py               # §11.10 「删除应用」(只有 deb 版有)
 │   └── tests/
 │       ├── base.py              # TestCase 基类
 │       ├── cpu.py / gpu.py / fan.py / emmc.py / ...
@@ -171,7 +192,8 @@ aging-test/
 ├── static/
 │   ├── index.html               # Vue 3 单页 (5s 静默期提示)
 │   ├── app.js
-│   └── style.css
+│   ├── style.css
+│   └── vue.global.prod.js       # **Vue 本地内置** —— 界面不许依赖公网 (unpkg 取不到 ⇒ 整页起不来)
 ├── scripts/
 │   ├── install_deps.sh          # apt 装系统工具 (与 §11.7 清单一致; **chromium 只查不装**)
 │   ├── check_deps.sh            # 关键工具缺位自检 (装机末尾 / 产线 debug 用; --packages-only 只查包类)
@@ -180,6 +202,8 @@ aging-test/
 │   ├── verify_deb.sh            # 出货前的校验闸 (禁入 / 必入 / 元数据)
 │   ├── deploy.sh                # 发布辅助
 │   ├── install_desktop_icon.sh  # 装桌面图标 (可选)
+│   ├── uninstall.sh             # 「删除应用」收尾脚本 (装到 /usr/local/sbin, **包外面**; 只删应用, 报告留着; §11.10)
+│   ├── clock_sync.sh            # 「校**系统时钟**」helper (装到 /usr/local/sbin, **包外面**; sudoers 只放行它这一条路径; §9.3.4.2)
 │   ├── check_eth.sh             # 网口自检 (链路 + ping)
 │   ├── check_service.sh         # 服务在不在 (产线 debug 用)
 │   ├── check_history_db.py      # 历史库体检 (0 好 / 1 坏 / 2 用法 / **3 下不了结论**)
@@ -219,15 +243,33 @@ aging-test/
 | 端点 | 方法 | 说明 |
 |---|---|---|
 | `/api/health` | GET | 健康检查 |
-| `/api/config` | GET | 配置 + 测试项 + **推荐顺序** |
-| `/api/test/start` | POST | 启动测试 (按 §7.6 推荐顺序) |
-| `/api/test/retest` | POST | mini-run: 只重跑失败/出错/**跳过**/**没跑到**的项, **合并回被重测的那一轮**并重导那一份报告 (§7.7)。总结页与历史记录两个入口共用它, 只有目标轮次不同 |
-| `/api/test/stop` | POST | 停止 |
+| `/api/config` | GET | 配置 + 测试项 + **推荐顺序** + SN + `history_db` 状态 + 盘上空间提醒 + `cleanup`(只有 deb 版有) |
+| `/api/test/start` | POST | 启动测试 (按 §7.6 推荐顺序)。⚠️ **板子重启过 ⇒ 必须把上一轮要跑的那几项全勾上**, 少勾一项就拒绝开跑(回执带 `missing`, 界面会替你勾上) (§7.7.7) |
+| `/api/test/retest` | POST | mini-run: 只重跑失败/出错/**跳过**/**没跑到**的项, **合并回被重测的那一轮**并重导那一份报告 (§7.7)。⚠️ **只对「刚跑完的这一轮」开放**(历史记录里那个入口 2026-11-23 已撤); 板子重启过 ⇒ 拒绝 ⇒ 要重跑整轮 (§7.7.5) |
+| `/api/test/retest-gate` | GET | 问「这一轮现在能不能只补测几项」⇒ 界面上的按钮由它说了算 (§7.7.5) |
+| `/api/test/stop` | POST | 停止整轮 |
+| `/api/test/next` | POST | 只跳过当前这一项, 接着测下一项 (§7.2.1) |
+| `/api/test/operator` | POST | 弹框里工人选「已插好重测 / 跳过」(§7.3) |
 | `/api/test/status` | GET | 当前状态 |
 | `/api/deps/check` | GET | 装机时缺工具自检 (拒绝出货) |
+| `/api/cleanup/plan` | GET | 「会删什么 / 会留什么」—— **只有 deb 版有**, 不是 deb 装就 404 (§11.10) |
+| `/api/cleanup/check` | POST | 动手前的检查 (**什么都不删**); 需带 `X-Aging-Cleanup: 1` 头, 且**默认只许本机** (`service.allow_remote_cleanup`) |
+| `/api/cleanup/start` | POST | 动手删除; 同样要那个头 + 本机限制; `confirm` 收的是**布尔量** (弹窗按钮带来的), 不是手打的确认词 |
+| `/api/shutdown` | POST | 关服务 (默认只许本机, `service.allow_remote_shutdown`) |
 | `/api/history` | GET | 历史列表 (**一行 = 一条归档记录**; 默认不列重测轮, `?include_mini=1` 看原始行。按 `COALESCE(updated_at, started_at) DESC` 排 —— 被重测合并过的记录刚动过, 排在最上面) |
-| `/api/history/{id}` | GET | 单次详情 (带 `retest_runs`: 这一轮底下有几轮重测、每轮重测了什么、日志) |
-| `/ws` | WS | 实时事件流 (`progress / log / metric / alert / between_tests / run_started / test_started / test_finished / run_finished / parent_merged / usb_report_saved / usb_report_missing`) |
+| `/api/history/{id}` | GET | 单次详情 (带 `retest_runs`: 这一轮底下有几轮重测、每轮重测了什么、日志)。⚠️ 详情里的「重新测试这一轮」是**重跑整轮**(前端改勾选 + 回配置页), **不**走补测接口 |
+| `/api/history/{id}/pdf` | GET / POST | 取 / 重导这一轮的 PDF 报告 |
+| `/api/upload/run/{id}` | POST | **工人手动触发**上传这一轮(§8.2.6): 排队(落盘)+ 立刻试一次; 传失败留在队列里由后台重试, **绝不影响测试结论**。⚠️ **默认只许本机** (`service.allow_remote_upload`) |
+| `/api/upload/status` | GET | 上传队列状态(待传几份 / 已传几份) |
+| `/api/upload/state/{id}` | GET | 某一轮的上传状态(已上传 / 待传 / 未传) |
+| `/ws` | WS | 实时事件流 (`snapshot / resync / progress / log / metric / alert / between_tests / run_started / test_started / test_finished / run_finished / waiting_operator / operator_wait_timeout / test_retesting / parent_merged / report_ready / report_failed / usb_report_saved / usb_report_missing / db_write_failed`) |
+
+> ⚠️ **服务绑在 `0.0.0.0`, 同网段打得到** —— 所以有几类接口**默认只许本机**
+> (`config.yaml` 的 `service.*`): `allow_remote_shutdown`(关服务)、
+> `allow_remote_cleanup`(删除应用)、`allow_remote_upload`(上传报告到服务器)
+> 默认 `false`; `allow_remote_test_control`
+> (开跑/停止/下一项)默认 `true` —— 产线就是用平板开这个界面的, 收死会直接停产,
+> 但它是**写出来的默认值**, 服务开机时会在日志里说清哪几个接口对同网段开放。
 
 ## 🛠️ 后续 TODO
 
@@ -256,10 +298,16 @@ aging-test/
 
 - `run_started` (带 `started_at` —— 顶栏读秒的起点) / `run_finished` (带 `started_at` + `finished_at` **这一对** —— 两个数得来自同一轮)
 - `test_started` / `test_finished`
+- `tests_planned` (开跑前的完整清单; **前端不消费** —— 逐项列表的权威来源是快照里的 `test_queue`)
 - `progress` (pct, msg)
 - `log` (line)
 - `metric` (key, value)
+- `alert` (大横幅: 需要人工介入时抢那一眼)
+- `between_tests` (两项之间的静默期) / `waiting_operator` (后端停住等人) / `operator_wait_timeout` / `test_retesting`
+- `parent_merged` (重测结果合并回父轮)
+- `report_ready` / `report_failed` (报告导出成败 —— **导不出不许掀翻结论**)
 - `usb_report_saved` / `usb_report_missing` (带 `path` / `filename` / `message` —— 报告存到 U 盘了没有, **只影响那一条提示, 不影响本轮判定**)
+- `snapshot` (重连时补发的当前全量状态) / `resync` (状态对不上, 让前端重拉快照) / `db_write_failed` (历史库写失败 —— 只提示, 不改本轮判定)
 
 ### 跑测试
 
@@ -267,17 +315,28 @@ aging-test/
 .venv/bin/python tests/run_all.py        # 一次跑完所有回归测试 (Python + 前端)
 ```
 
-> **变异测试**单独跑 —— 那是「证明断言咬得动」的, 把代码亲手改坏看测试会不会红:
+> **变异测试**单独跑 —— 那是「证明断言咬得动」的, 把代码亲手改坏看测试会不会红。
+>
+> 仓库里现在有 **73 个变异脚本 / 789 条变异**(`tests/_mutate_*.py` 与
+> `tests/_mutate_*.js`, 一个脚本守一处规矩)。**别照着下面这份清单挑着跑** ——
+> 清单会漂, 真相在仓库里:
 >
 > ```bash
-> node tests/_mutate_timer.js              # 前端: 计时 + 版式 (23 处)
-> node tests/_mutate_retest_history.js      # 前端: 重测入口的挑项口径与合并 (22 处)
+> # ① 先静态过一遍所有锚点(快, 不跑测试)——
+> #    「变异点还在不在」「是不是唯一」—— 失效的变异等于**从来没被验过**
+> .venv/bin/python tests/_sweep_anchors.py
+>
+> # ② 再跑单个变异脚本(它自己会建副本、改坏副本、跑对应测试、看会不会红)
+> node tests/_mutate_timer.js                          # 前端: 计时 + 版式 (20 处)
 > .venv/bin/python tests/_mutate_report_durations.py   # 后端: 报告里的时间 (22 处)
-> .venv/bin/python tests/_mutate_runner_finished_timing.py  # 后端: run_finished 带的那对时间 (4 处)
-> .venv/bin/python tests/_mutate_tfcard_hang.py   # 后端: 卡挂死时的判定与收尾 (11 处)
-> .venv/bin/python tests/_mutate_interrupted_reconcile.py  # 后端: 服务夭折后残留轮次的收尾 (8 处)
-> .venv/bin/python tests/_mutate_merge.py   # 后端: 重测合并与「结论只能被结论替换」 (26 处)
+> .venv/bin/python tests/_mutate_merge.py              # 后端: 重测合并 (26 处)
+> .venv/bin/python tests/_mutate_cpu_evidence.py       # 后端: 加压现场证据 (61 处)
 > ```
+>
+> ⚠️ **回归套件(`tests/run_all.py`)不跑变异脚本** —— 它们慢, 而且要单独看结果。
+> ⚠️ **变异只在副本上做** —— 仓库里的 `static/`、`server/` 是产线在跑的那份。
+> ⚠️ **改完源码一定要重跑 ①** —— 锚点会随源码漂(2026-11-17 复扫就查出 **9 条失效**的,
+> 那 9 条变异**从来没被验过**); 修法: 把锚点改成**当前源码文本**且**保持唯一**。
 
 ## 📄 License
 

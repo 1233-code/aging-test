@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>报告看板 · 原型（假数据）</title>
+<style>
+  :root{
+    --bg:#f5f7f9; --panel:#ffffff; --line:#dfe4ea; --line2:#eef1f4;
+    --ink:#2b333c; --ink2:#5c6773; --ink3:#8a949f;
+    --accent:#3a6ea5; --accent-bg:#eaf1f8;
+    --ok:#2f7a4d; --ok-bg:#eaf5ee;
+    --bad:#a33b32; --bad-bg:#fbeceb;
+    --warn:#8a6d3b; --warn-bg:#f7f1e4;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:14px/1.6 "WenQuanYi Zen Hei","Microsoft YaHei",system-ui,sans-serif}
+  .wrap{max-width:1280px;margin:0 auto;padding:20px 22px 60px}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{color:var(--ink2);font-size:13px;margin-bottom:14px}
+  .proto-note{background:var(--warn-bg);border:1px solid #e7dcc0;color:var(--warn);
+              border-radius:6px;padding:8px 12px;font-size:13px;margin-bottom:16px}
+  /* ── 筛选行 ── */
+  .filters{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+           padding:12px 14px;display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+  .fgroup{display:flex;align-items:center;gap:6px}
+  .flabel{color:var(--ink2);font-size:13px;white-space:nowrap}
+  select,input[type=text],input[type=date]{font:inherit;color:var(--ink);background:#fff;
+      border:1px solid var(--line);border-radius:5px;padding:5px 8px;min-width:120px}
+  input[type=text]{min-width:190px}
+  .btn-reset{margin-left:auto;background:#fff;border:1px solid var(--line);border-radius:5px;
+      padding:5px 12px;color:var(--ink2);cursor:pointer}
+  .btn-reset:hover{background:var(--line2)}
+  /* ── 跳转条 ── */
+  .jumpbar{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+           padding:9px 14px;margin:12px 0 18px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .jumpbar .flabel{margin-right:2px}
+  .jumpbtn{background:#fff;border:1px solid var(--line);border-radius:20px;padding:3px 12px;
+           cursor:pointer;color:var(--ink2);font:inherit;font-size:13px}
+  .jumpbtn:hover{border-color:var(--accent);color:var(--accent)}
+  .jumpbtn.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  .jumphint{color:var(--ink3);font-size:12px;margin-left:auto}
+  /* ── 月份分区 ── */
+  .month{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin-bottom:16px;overflow:hidden}
+  .month-head{display:flex;align-items:baseline;gap:10px;padding:10px 14px;
+      background:#eef2f6;border-bottom:1px solid var(--line);font-size:15px;font-weight:bold}
+  .month-head .mcount{color:var(--ink2);font-weight:normal;font-size:12.5px}
+  .month-head .mtag{color:var(--ink3);font-weight:normal;font-size:12px}
+  .dev{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--line2);cursor:pointer}
+  .dev:last-child{border-bottom:none}
+  .dev:hover{background:#fafbfc}
+  .caret{width:14px;color:var(--ink3);font-size:11px}
+  .sn{font-family:"WenQuanYi Zen Hei Mono",Consolas,monospace;font-size:13.5px}
+  .devmeta{color:var(--ink3);font-size:12.5px;margin-left:auto;display:flex;gap:12px;align-items:center}
+  .runs{padding:2px 14px 10px 40px;background:#fbfcfd;border-bottom:1px solid var(--line2)}
+  .run{display:flex;align-items:center;gap:12px;padding:6px 8px;border-radius:5px;cursor:pointer;font-size:13px}
+  .run:hover{background:var(--accent-bg)}
+  .run .rt{width:120px;color:var(--ink2);font-variant-numeric:tabular-nums}
+  .run .rno{width:70px;color:var(--ink3)}
+  .chip{border-radius:4px;padding:1px 8px;font-size:12px;border:1px solid transparent;white-space:nowrap}
+  .chip.ok{background:var(--ok-bg);color:var(--ok);border-color:#cfe6d8}
+  .chip.bad{background:var(--bad-bg);color:var(--bad);border-color:#efcfcc}
+  .chip.warn{background:var(--warn-bg);color:var(--warn);border-color:#e7dcc0}
+  .chip.plain{background:#eef1f4;color:var(--ink2);border-color:var(--line)}
+  .ver{color:var(--ink3);font-size:12px}
+  /* ── 明细面板 ── */
+  .detail{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin-top:18px;padding:14px 16px}
+  .detail h3{margin:0 0 10px;font-size:15px}
+  .kv{display:grid;grid-template-columns:120px 1fr;gap:4px 12px;font-size:13px;margin-bottom:14px}
+  .kv .k{color:var(--ink2)}
+  table.vt{border-collapse:collapse;width:100%;font-size:13px;margin-bottom:12px}
+  table.vt th,table.vt td{border:1px solid var(--line);padding:6px 10px;text-align:left}
+  table.vt th{background:#eef2f6;font-weight:600;color:var(--ink2)}
+  .empty{text-align:center;color:var(--ink3);padding:40px 0}
+  .footnote{color:var(--ink3);font-size:12px;margin-top:18px;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>报告看板</h1>
+  <div class="sub">接收端（公网上的那台主机）上的列表 · 板子完全不参与</div>
+
+  <div class="proto-note">
+    <b>这是原型（假数据）</b> —— 接收端还没写（<code>C1~C6</code> 一个字都没有）。
+    这里只把 <code>docs/报告上传服务器设计.md</code> §21.4 的口径画出来看效果。
+  </div>
+
+  <!-- 筛选 -->
+  <div class="filters">
+    <div class="fgroup"><span class="flabel">日期</span>
+      <input type="date" id="dfrom"><span class="flabel">→</span><input type="date" id="dto"></div>
+    <div class="fgroup"><span class="flabel">SN</span>
+      <input type="text" id="sn" placeholder="前缀匹配，例 31175 或 SN-3117"></div>
+    <div class="fgroup"><span class="flabel">结论</span>
+      <select id="verdict"><option value="">全部</option><option value="pass">通过</option><option value="fail">不合格</option></select></div>
+    <div class="fgroup"><span class="flabel">完整·有未测</span>
+      <select id="complete"><option value="">全部</option><option value="1">完整</option><option value="0">有未测</option></select></div>
+    <button class="btn-reset" id="reset">清空筛选</button>
+  </div>
+
+  <!-- 月份跳转（只滚动，不改筛选） -->
+  <div class="jumpbar">
+    <span class="flabel">跳到月份</span>
+    <span id="jumps"></span>
+    <span class="jumphint">跳转只滚动定位，不改筛选结果</span>
+  </div>
+
+  <div id="board"></div>
+
+  <div class="detail" id="detail" hidden></div>
+
+  <div class="footnote">
+    口径：① 月份按 <b>接收端收到的时间</b> 归（不按设备来的时间 ⇒ 设备时钟偏几十天不影响归月）;
+    ② 一轮跨月 ⇒ 归到<b>当前版所在的那个月</b>，旧月份里不再出现;
+    ③ 四筛 + SN 前缀搜索<b>在分区之前生效</b>，空月份不出现;
+    ④ 月份跳转条只滚动，不改筛选; ⑤ 月份不是查询参数（后端接口不用动）;
+    ⑥ 接收端只列「收到过的轮次」⇒ <b>没有「未传」这一列</b>（那是板子端历史页的事）。
+  </div>
+</div>
+
+<script>
+/* ────────── 假数据（接收端视角）──────────
+   一轮 = 一个 (sn, run_id)。versions[] 是它被上传过的每一版，
+   最后一条 = 当前版。收时间用 received_at（接收端自己记的）。 */
+const DATA = [
+  // —— 2026-11 ——
+  {sn:"SN-31175c3d01850801f56", run_id:42, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-11-04T16:20:11", verdict:"pass"}]},
+  {sn:"SN-31175c3d01850801f56", run_id:43, items_total:9, items_ok:7, items_skipped:1, items_not_run:2,
+   versions:[{v:1, received_at:"2026-11-19T10:12:03", verdict:"fail"}]},
+  {sn:"SN-31175c3d01850801f56", run_id:44, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-11-19T10:12:55", verdict:"pass"}]},
+  {sn:"SN-4b771c9a02e5f118", run_id:7, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-11-02T14:33:40", verdict:"pass"}]},
+  {sn:"SN-4b771c9a02e5f118", run_id:8, items_total:9, items_ok:6, items_skipped:2, items_not_run:1,
+   versions:[{v:1, received_at:"2026-11-19T09:05:20", verdict:"fail"}]},
+  {sn:"SN-4b771c9a02e5f118", run_id:9, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-11-19T09:06:02", verdict:"pass"}]},
+  {sn:"SN-9c02de7711aa44b6e", run_id:1, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-11-19T11:47:09", verdict:"pass"}]},
+  {sn:"SN-c13ab5600ff9d211", run_id:12, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-11-08T08:31:12", verdict:"pass"}]},
+  // —— 2026-10 ——
+  {sn:"SN-31175c3d01850801f56", run_id:41, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-10-28T09:15:44", verdict:"pass"}]},
+  {sn:"SN-77de1a44c002b913", run_id:3, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-10-12T11:02:33", verdict:"pass"}]},
+  /* 跨月那一轮：第 1 版 10-31, 第 2 版 11-18 ⇒ 归到 11 月（旧月里不再出现） */
+  {sn:"SN-4b771c9a02e5f118", run_id:6, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-10-31T23:41:10", verdict:"fail"},
+             {v:2, received_at:"2026-11-18T17:22:07", verdict:"pass"}]},
+  // —— 2026-09 ——
+  {sn:"SN-9c02de7711aa44b6e", run_id:0, items_total:9, items_ok:5, items_skipped:3, items_not_run:1,
+   versions:[{v:1, received_at:"2026-09-12T14:02:58", verdict:"fail"}]},
+  {sn:"SN-77de1a44c002b913", run_id:2, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-09-30T18:20:41", verdict:"pass"}]},
+  {sn:"SN-c13ab5600ff9d211", run_id:11, items_total:9, items_ok:9, items_skipped:0, items_not_run:0,
+   versions:[{v:1, received_at:"2026-09-22T07:55:26", verdict:"pass"}]},
+];
+
+const cur = r => r.versions[r.versions.length-1];
+const monthOf = r => cur(r).received_at.slice(0,7);
+/** SN 归一：去掉开头的 "SN-" 再比 ⇒ 工人打 "31175" 或 "SN-31175" 都找得到 */
+const norm = s => String(s||"").replace(/^SN-/i,"").toLowerCase();
+const notRun = r => r.items_skipped + r.items_not_run;   /* D19：aborted 是 skipped 的子集，不另加 */
+const verText = v => v === "pass" ? "✅ 通过" : "❌ 不合格";
+
+function filtered(){
+  const f = document.getElementById("dfrom").value;
+  const t = document.getElementById("dto").value;
+  const sn = document.getElementById("sn").value.trim().toLowerCase();
+  const vd = document.getElementById("verdict").value;
+  const cp = document.getElementById("complete").value;
+  return DATA.filter(r=>{
+    const d = cur(r).received_at.slice(0,10);
+    if(f && d < f) return false;
+    if(t && d > t) return false;
+    if(sn && !norm(r.sn).startsWith(norm(sn))) return false;
+    if(vd && cur(r).verdict !== vd) return false;
+    if(cp === "1" && notRun(r) > 0) return false;
+    if(cp === "0" && notRun(r) === 0) return false;
+    return true;
+  });
+}
+
+function grouped(rows){
+  const months = new Map();
+  rows.forEach(r=>{
+    const m = monthOf(r);
+    if(!months.has(m)) months.set(m, new Map());
+    const devs = months.get(m);
+    if(!devs.has(r.sn)) devs.set(r.sn, []);
+    devs.get(r.sn).push(r);
+  });
+  const out = [];
+  [...months.keys()].sort().reverse().forEach(m=>{
+    const devs = [...months.get(m).entries()].map(([sn, rs])=>{
+      rs.sort((a,b)=> cur(b).received_at.localeCompare(cur(a).received_at));
+      return {sn, rs, last: cur(rs[0]).received_at};
+    });
+    devs.sort((a,b)=> b.last.localeCompare(a.last));
+    out.push({m, devs, ndev: devs.length, nrun: devs.reduce((s,d)=>s+d.rs.length,0)});
+  });
+  return out;
+}
+
+const openSet = new Set();          /* 展开了哪些 SN */
+let selRun = null;
+
+function render(){
+  const rows = filtered();
+  const gs = grouped(rows);
+
+  /* 跳转条：只列出筛选结果里出现过的月份 */
+  const jumps = document.getElementById("jumps");
+  jumps.innerHTML = "";
+  gs.forEach(g=>{
+    const b = document.createElement("button");
+    b.className = "jumpbtn"; b.textContent = g.m;
+    b.onclick = ()=>{
+      const el = document.getElementById("m-"+g.m);
+      if(el) el.scrollIntoView({behavior:"smooth", block:"start"});
+      document.querySelectorAll(".jumpbtn").forEach(x=>x.classList.remove("on"));
+      b.classList.add("on");
+    };
+    jumps.appendChild(b);
+  });
+
+  const board = document.getElementById("board");
+  board.innerHTML = "";
+  if(!gs.length){
+    board.innerHTML = '<div class="empty">没有符合条件的报告。<br>（接收端只列「收到过的轮次」，所以「没传上去的」不在这里）</div>';
+    renderDetail();
+    return;
+  }
+  gs.forEach(g=>{
+    const sec = document.createElement("div");
+    sec.className = "month"; sec.id = "m-"+g.m;
+    const head = document.createElement("div");
+    head.className = "month-head";
+    head.innerHTML = '<span>'+g.m+'</span><span class="mcount">'+g.ndev+' 台设备 / '+g.nrun+' 轮</span>'
+                   + '<span class="mtag">按接收端收到的时间归月</span>';
+    sec.appendChild(head);
+    g.devs.forEach(d=>{
+      const key = g.m+"|"+d.sn;
+      const dev = document.createElement("div");
+      dev.className = "dev";
+      const opened = openSet.has(key);
+      const nrun = d.rs.length;
+      const bad = d.rs.filter(r=>cur(r).verdict==="fail").length;
+      const un  = d.rs.filter(r=>notRun(r)>0).length;
+      dev.innerHTML = '<span class="caret">'+(opened?"▾":"▸")+'</span>'
+        + '<span class="sn">'+d.sn+'</span>'
+        + '<span class="devmeta">'
+        +   '<span>'+nrun+' 轮</span>'
+        +   (bad? '<span class="chip bad">'+bad+' 轮不合格</span>':'')
+        +   (un?  '<span class="chip warn">'+un+' 轮有未测</span>':'')
+        +   '<span>最近 '+cur(d.rs[0]).received_at.replace("T"," ").slice(0,16)+'</span>'
+        + '</span>';
+      dev.onclick = ()=>{ openSet.has(key)?openSet.delete(key):openSet.add(key); render(); };
+      sec.appendChild(dev);
+      if(opened){
+        const box = document.createElement("div");
+        box.className = "runs";
+        d.rs.forEach(r=>{
+          const c = cur(r);
+          const row = document.createElement("div");
+          row.className = "run";
+          row.innerHTML = '<span class="rt">'+c.received_at.replace("T"," ").slice(0,16)+'</span>'
+            + '<span class="rno">第 '+r.run_id+' 轮</span>'
+            + '<span class="chip '+(c.verdict==="pass"?"ok":"bad")+'">'+verText(c.verdict)+'</span>'
+            + (notRun(r)>0? '<span class="chip warn">未测 '+notRun(r)+' 项</span>'
+                          : '<span class="chip plain">完整</span>')
+            + (r.versions.length>1? '<span class="ver">v'+c.v+'（共 '+r.versions.length+' 版）</span>'
+                                 : '<span class="ver">v'+c.v+'</span>');
+          row.onclick = ()=>{ selRun = r; renderDetail(); render(); };
+          box.appendChild(row);
+        });
+        sec.appendChild(box);
+      }
+    });
+    board.appendChild(sec);
+  });
+  renderDetail();
+}
+
+function renderDetail(){
+  const box = document.getElementById("detail");
+  if(!selRun){ box.hidden = true; box.innerHTML=""; return; }
+  const r = selRun, c = cur(r);
+  const missed = r.items_skipped + r.items_not_run;
+  box.hidden = false;
+  box.innerHTML = '<h3>明细 —— '+r.sn+' · 第 '+r.run_id+' 轮</h3>'
+   + '<div class="kv">'
+   + '<div class="k">当前版本</div><div>第 '+c.v+' 版（收到于 '+c.received_at.replace("T"," ")+'）</div>'
+   + '<div class="k">结论</div><div><span class="chip '+(c.verdict==="pass"?"ok":"bad")+'">'+verText(c.verdict)+'</span></div>'
+   + '<div class="k">完整度</div><div>'+(missed>0? '有未测 '+missed+' 项（skipped '+r.items_skipped+' + not_run '+r.items_not_run+'）' : '完整（9 项全测）')+'</div>'
+   + '<div class="k">报告</div><div><button class="btn-reset" style="margin:0">下 PDF</button></div>'
+   + '</div>'
+   + '<table class="vt"><tr><th>版本</th><th>收到时间</th><th>结论</th><th></th></tr>'
+   + r.versions.slice().reverse().map(v=>'<tr><td>第 '+v.v+' 版'+(v.v===c.v?'（当前）':'')+'</td>'
+        + '<td>'+v.received_at.replace("T"," ")+'</td>'
+        + '<td>'+verText(v.verdict)+'</td>'
+        + '<td><button class="btn-reset" style="margin:0">下 PDF</button></td></tr>').join("")
+   + '</table>'
+   + '<div class="footnote" style="margin-top:0">旧版<b>留着不删</b>（出货证据）; '
+   + '「第几版」由接收端自己记 ⇒ 板子端零改动。</div>';
+}
+
+["dfrom","dto","sn","verdict","complete"].forEach(id=>{
+  document.getElementById(id).addEventListener("input", render);
+  document.getElementById(id).addEventListener("change", render);
+});
+document.getElementById("reset").onclick = ()=>{
+  ["dfrom","dto","sn","verdict","complete"].forEach(id=>document.getElementById(id).value="");
+  render();
+};
+/* ⚠️ **默认什么都不展开** —— 打开看板先看到「哪些月份 / 哪些设备 / 几轮」,
+   要看某一台设备的每一轮 ⇒ 点那一行展开; 要看某一轮的版本历史 ⇒ 再点那一行。
+   ⇒ 免得一打开就是一堆明细把人淹了 */
+render();
+</script>
+</body>
+</html>

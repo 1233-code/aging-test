@@ -50,13 +50,13 @@ MUTATIONS = [
     ),
     (
         "server/runner.py",
-        '        event.setdefault("server_now", clock.now())',
+        '        event.setdefault("server_now", self._now())',
         '        event.setdefault("server_now", time.time())',
         "RUNNER: 广播的 server_now 用的是墙钟(前端又跨尺度了)",
     ),
     (
         "server/runner.py",
-        '            "server_now": clock.now(),',
+        '            "server_now": self._now(),',
         '            "server_now": time.time(),',
         "RUNNER: 快照的 server_now 用的是墙钟(刷新页面就又不对表)",
     ),
@@ -69,7 +69,11 @@ MUTATIONS = [
     ),
     (
         "server/clock.py",
-        "    save_anchor(cur=ts)",
+        "    save_anchor(cur=ts)\n"
+        "    return True\n"
+        "\n"
+        "\n"
+        "# ==================== 认下「权威时间」 ====================",  
         "    save_anchor()",
         "CLOCK: 认下真时间之后写锚点又走『此刻』⇒ 推算模式永远结束不了",
     ),

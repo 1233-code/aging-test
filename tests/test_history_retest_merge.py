@@ -44,6 +44,8 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from server import db as DB
+from server.boot_evidence import current_boot_id as _current_boot_id  # noqa: E402
+_BOOT_ID = _current_boot_id()
 from server import report as report_mod
 from server import runner as R
 from server.db import Database
@@ -174,7 +176,12 @@ async def make_parent(results, status="failed", sn="TESTSN0001"):
 
     results = {test_name: status}
     """
-    config = {"tests": {n: {"enabled": True} for n in results}}
+    # ⚠️ **开机 ID**(2026-11-23): 真跑一轮时 runner 会把这一轮的开机 ID
+    #   记进 config ⇒ 补测闸门才有得比。少了它 ⇒ 闸门按「老记录(判不出
+    #   板子有没有重启过)」**拦住**(fail-closed)⇒ 这个测试(测的是合并
+    #   语义, 跟闸门无关)会被误伤。
+    config = {"tests": {n: {"enabled": True} for n in results},
+              "boot_id": _BOOT_ID}
     rid = await Database.create_run(
         config, {"sn": sn, "operator": "产线甲", "batch": "B1"})
     for n, st in results.items():
@@ -270,6 +277,21 @@ async def case2():
         check(fin[0]["summary"]["passed"] == 3,
               "run_finished 的计数也是合并后的 3", fin[0]["summary"]["passed"])
 
+    # ⚠️ **快照里的 summary 也得是合并后的那份**(2026-11-20 第三轮复查)——
+    #   合并时 runner 把 `results` / `test_queue` 全切成了**父轮**的,
+    #   而 `summary` 以前还留着**重测轮自己**的(只测了 1 项)⇒
+    #   工人一按 F5 / 一重连(走的是快照)⇒ 「逐项结果」是父轮的 3 项、
+    #   「summary」却是重测轮的 1 项 ⇒ 界面那句「这一轮未测了 N 项」
+    #   算出来是 **0** ⇒ **同一个页面上两处数字自相矛盾** ⇒ 而操作者正是
+    #   靠这个数字决定传哪一份(D16/D17)⇒ 合并完必须把 summary 换掉。
+    _snap = rn.snapshot()
+    check((_snap.get("summary") or {}).get("passed") == 3,
+          "快照里的 summary 是**合并后**的 3(不是重测轮自己的 1)",
+          _snap.get("summary"))
+    check((_snap.get("summary") or {}).get("total") == 3,
+          "快照里的 summary 的总数也是父轮的 3",
+          _snap.get("summary"))
+
 
 async def case1b():
     section("【1b】error 项也要计入 total —— 「没测成」也是这一项的结论")
@@ -321,15 +343,22 @@ async def case3():
 
 async def case4():
     section("【4】「第 N 次测试通过」: 首测 1 → 第一次重测 2 → 第二次重测 3")
+    # ⚠️ **2026-11-23 改**: 补测**只补「没测成」的项**(用户原话: 「只有在
+    #   当轮测试失败或者跳过的测试项目可在测试结束后重测」)⇒ 后端自己核
+    #   了一遍(`parent_retestable_names()`)⇒ **已经 passed 的项不许补测**。
+    #   ⇒ 所以「再重测一次」这个场景, 第一次重测**必须还是没过**(父轮那一项
+    #   仍是 failed ⇒ 仍属「没测成」⇒ 还能再补测)⇒ attempt 才有第 3 次。
+    #   (以前这里第一次重测就过了 ⇒ 按新口径那一项已经 passed ⇒ 再点补测
+    #   会被拒 —— 见【24】。)
     parent = await make_parent({"fx_a": "passed", "fx_c": "failed"})
-    STATUS["fx_c"] = "passed"
+    STATUS["fx_c"] = "failed"          # 第一次重测**还是没过**
     await run_mini(parent, ["fx_c"])
     run = await Database.get_run(parent)
     att = {r["test_name"]: r["attempt"] for r in run["results"]}
     check(att.get("fx_a") == 1, "没重测过的那项 attempt = 1", att.get("fx_a"))
     check(att.get("fx_c") == 2, "重测过一次 → 第 2 次", att.get("fx_c"))
 
-    # 再重测一次 (这次还是过的)
+    # 再重测一次 (这次过了)
     STATUS["fx_c"] = "passed"
     await run_mini(parent, ["fx_c"])
     run = await Database.get_run(parent)
@@ -338,16 +367,60 @@ async def case4():
     check(run["retest_count"] == 2, "retest_count = 2", run["retest_count"])
 
 
+async def case24():
+    section("【24】**已经过了**的项不许再补测(用户原话: 「重测只测试失败项和未测项目」)")
+    # 这一条是 2026-11-23 第二轮复核补的洞: 后端以前**不核**「哪些项可以
+    # 补测」⇒ 拿 curl POST 一个**已经 passed** 的项名, 接口照跑 ⇒
+    #   父轮的结果/汇总被改 ⇒ 「拿旧结论冒充新结论」这条路换条道照样通。
+    # ⇒ 现在后端自己算(`parent_retestable_names()`): 已经 passed 的项
+    #   **不在可补测清单里** ⇒ 不开跑。
+    parent = await make_parent({"fx_a": "passed", "fx_c": "failed"})
+    STATUS["fx_c"] = "passed"
+    await run_mini(parent, ["fx_c"])
+    run = await Database.get_run(parent)
+    st = {r["test_name"]: r["status"] for r in run["results"]}
+    check(st.get("fx_c") == "passed", "fx_c 重测后已经过了", st.get("fx_c"))
+
+    # 现在点名补测**已经过了**的 fx_a ⇒ 拒绝开跑
+    rn, res, events = await run_mini(parent, ["fx_a"])
+    check(res.get("ok") is not True,
+          "点名补测「已经过了」的项 ⇒ 拒绝开跑", res)
+    check(res.get("reason_code") == "nothing_retestable",
+          "回执说清楚是「这一轮没有可以补测的项」", res.get("reason_code"))
+    check(res.get("need_full_test") is True,
+          "回执带 need_full_test(界面提示要重跑整轮)", res.get("need_full_test"))
+    check("fx_a" in (res.get("not_retestable") or []),
+          "回执里点名是哪几项不许补测(工人点得出是哪几项)",
+          res.get("not_retestable"))
+
+    # 库里的东西**一个字都没被动过**
+    run2 = await Database.get_run(parent)
+    check(run2["retest_count"] == 1,
+          "被拒的那一次**没有**建补测轮(retest_count 还是 1)",
+          run2.get("retest_count"))
+    st2 = {r["test_name"]: r["status"] for r in run2["results"]}
+    check(st2.get("fx_a") == "passed", "父轮那一项的结论原样保留",
+          st2.get("fx_a"))
+
+
 async def case5():
     section("【5】合并后父轮在历史列表里排**最上面**")
     # ⚠️ 被合并的必须是**先建**的那条 —— 它 started_at 更早, 可它刚刚才动过。
     #    这样才区分得出两种排序: 按 updated_at 排 → 它排第一(刚合完, 工人
     #    找得到); 按 started_at 排 → 它沉底(工人刚合完却找不到它)。
     #    (两个用例里的记录都是先建后合, 排序写错了也看不出来 —— 踩过。)
+    #
+    # ⚠️ **2026-11-23 改**: 补测**只对「当轮」开放**(§7.7 用户定的:
+    #    「历史记录里面的重测去掉」)⇒ 补测**更早**的那一条会被拒 ⇒
+    #    这个排序场景改用**合并机制本身**来验(`Database.apply_merge` ——
+    #    跟 `runner._merge_into_parent()` 走的是同一条路, 同样把
+    #    updated_at 抬到现在)⇒ 排序的口径照样被盯着。
     old = await make_parent({"fx_a": "passed", "fx_c": "failed"})
     other = await make_parent({"fx_a": "passed"})
-    STATUS["fx_c"] = "passed"
-    await run_mini(old, ["fx_c"])          # 重测**先建**的那条
+    await Database.apply_merge(old, "passed", {"total": 2, "passed": 2,
+                                               "failed": 0, "error": 0,
+                                               "skipped": 0, "not_run": 0,
+                                               "planned": 2})
     rows = await Database.list_runs(50)
     ids = [r["id"] for r in rows]
     check(ids and ids[0] == old,
@@ -663,8 +736,9 @@ async def case15():
     # → 收尾逻辑把那一项记成 `stopped`。
     #
     # `stopped` 跟 `skipped` 一样是「**没测成**」—— 补上料、把板子复位之后
-    # 就该能再测一次。前端的重测集合里必须有它(见 test_frontend_retest_history
-    # 【14】), **后端这一半**在这儿钉住: 后端收的是一份**显式的项名清单**,
+    # 就该能再测一次。前端的重测集合里必须有它(见
+    # tests/test_frontend_retest_gate.js 那一套), **后端这一半**在这儿钉住:
+    # 后端收的是一份**显式的项名清单**,
     # 不该因为这一项上一轮是 stopped 就拒绝。
     parent = await make_parent({"fx_a": "passed", "fx_b": "stopped"},
                                status="stopped")
@@ -693,7 +767,8 @@ async def case16():
     # 就宣布「整体通过」。这一条跟【15】是一对: 全都测过了才能判通过。
     config = {"tests": {"fx_a": {"enabled": True},
                         "fx_b": {"enabled": True},
-                        "fx_c": {"enabled": True}}}
+                        "fx_c": {"enabled": True}},
+              "boot_id": _BOOT_ID}
     parent = await Database.create_run(
         config, {"sn": "TESTSN0001", "operator": "产线甲", "batch": "B1"})
     await Database.upsert_result(parent, "fx_a", status="passed",
@@ -893,11 +968,15 @@ async def case22():
     # 重测一轮**什么都没跑** ⇒ 没有任何结果合并回父轮 ⇒ 界面永远停在
     # 「⏳ 等待」。**静默地什么都不做比报错糟糕得多** —— 工人以为在重测,
     # 机器上其实什么都没发生。
+    # ⚠️ **开机 ID**(2026-11-23): 这两套「父轮配置」是**整个替换**掉
+    #   config_json 的 ⇒ 别把开机 ID 弄丢了 ⇒ 少了它闸门会按「老记录」拦下。
     for label, parent_cfg in (
-        ("父轮配置里没有这一项", {"tests": {"fx_a": {"enabled": True}}}),
+        ("父轮配置里没有这一项",
+         {"tests": {"fx_a": {"enabled": True}}, "boot_id": _BOOT_ID}),
         ("父轮配置里写着 enabled=false",
          {"tests": {"fx_a": {"enabled": True},
-                    "fx_b": {"enabled": False}}}),
+                    "fx_b": {"enabled": False}},
+          "boot_id": _BOOT_ID}),
     ):
         parent = await make_parent({"fx_a": "passed", "fx_b": "failed"},
                                    status="failed")
@@ -964,7 +1043,7 @@ async def main():
     cases = [case1, case1b, case2, case3, case4, case5, case6, case7,
              case8, case9, case10, case11, case12, case13, case14,
              case15, case16, case17, case18, case19, case20,
-             case21, case22, case23]
+             case21, case22, case23, case24]
     for c in cases:
         STATUS.clear()
         LOGS.clear()

@@ -141,7 +141,7 @@ def launcher_reports_failure():
         return
     tmp = tempfile.mkdtemp(prefix="launcher-")
     try:
-        exe = os.path.join(tmp, "启动老化测试")
+        exe = os.path.join(tmp, "双击打开老化测试")
         r = subprocess.run(["gcc", "-O2", "-static", "-o", exe,
                             os.path.join(REPO, "scripts", "usb_launcher.c")],
                            capture_output=True, text=True)

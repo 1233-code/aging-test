@@ -50,7 +50,9 @@ function detailOf(id) {
 // 普通的 fetch 桩: 立即返回
 function fastFetch() {
     return (url) => {
-        if (url === '/api/history') {
+        // ⚠️ 2026-11-17: 历史列表现在多要 200 条(默认只有 50 条 ⇒
+        //   工人上个月的板子根本查不到)⇒ URL 带了 ?limit=200。
+        if (url === '/api/history' || url === '/api/history?limit=200') {
             return Promise.resolve({ json: () => Promise.resolve(RUNS) });
         }
         const m = /^\/api\/history\/(\d+)$/.exec(url);
@@ -109,7 +111,7 @@ async function main() {
         const pending = {};
         const controlled = (url) => {
             const m = /^\/api\/history\/(\d+)$/.exec(url);
-            if (url === '/api/history') {
+            if (url === '/api/history' || url === '/api/history?limit=200') {
                 return Promise.resolve({ json: () => Promise.resolve(RUNS) });
             }
             const id = Number(m[1]);

@@ -197,8 +197,11 @@ async def case1():
           "aborted = 0 (跳一项**不算**中止整轮)", summary.get("aborted"))
     check(summary.get("total") == 2,
           "total = 2 (跳掉的那项不算执行过)", summary.get("total"))
-    check(status == "passed",
-          "整轮判 passed —— 「下一项」不是中止, 整轮照常收尾", status)
+    # ⚠️ 2026-11-13 起: **有未测项 ⇒ 整轮不能判 passed** ⇒ 这里判 `partial`
+    #    (「下一项」不是中止 ⇒ 仍然**不是** stopped —— 这两条要分开看)。
+    check(status == "partial",
+          "整轮判 partial —— 有一项没测 ⇒ 不是「整体通过」; "
+          "但**不是** stopped(「下一项」不是中止, 整轮照常收尾)", status)
     ok, extra = acct_ok(summary)
     check(ok, "各状态计数加起来 == 勾选数", extra)
 
@@ -366,13 +369,34 @@ async def case7():
     merged2 = await Database.recompute_run(rid2)
     check(merged2["summary"].get("aborted") == 0,
           "对照: aborted = 0", merged2["summary"].get("aborted"))
-    check(merged2["status"] == "passed",
-          "对照: 环境原因的跳过**不**把整轮判成 stopped", merged2["status"])
+    check(merged2["status"] == "partial",
+          "对照: 环境原因的跳过 ⇒ 判 partial —— **不是** stopped(不是中止), "
+          "也**不是** passed(有项压根没测, 不能说「所有项目都通过」)",
+          merged2["status"])
 
 
 async def case8():
     print("\n【8】两个 API 端点各自打到对应的 runner 方法")
     from server import main as M
+
+    # ⚠️ 2026-11-16: 这两个端点现在**带 `request: Request`**(接口收口:
+    #   按来源限本机, 见 server/main.py::_require_source)⇒ 直接调端点函数
+    #   时得**自己造一个 Request**, 否则报
+    #   「test_stop() missing 1 required positional argument: 'request'」。
+    # 造一个**本机来源**的 —— 本机来源在任何开关配置下都放行 ⇒ 这个用例
+    # 不会因为 config.yaml 里的 service: 开关而飘。
+    from starlette.requests import Request
+
+    def local_request(path):
+        scope = {
+            "type": "http", "http_version": "1.1", "method": "POST",
+            "path": path, "raw_path": path.encode(), "query_string": b"",
+            "root_path": "", "scheme": "http",
+            "server": ("127.0.0.1", 8000),
+            "client": ("127.0.0.1", 51234),
+            "headers": [],
+        }
+        return Request(scope)
 
     calls = []
 
@@ -403,8 +427,8 @@ async def case8():
     old = M.runner
     M.runner = FakeRunner()
     try:
-        r_stop = await ep_stop()
-        r_next = await ep_next()
+        r_stop = await ep_stop(local_request("/api/test/stop"))
+        r_next = await ep_next(local_request("/api/test/next"))
     finally:
         M.runner = old
 

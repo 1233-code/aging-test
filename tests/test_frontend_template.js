@@ -8,7 +8,20 @@
  * 这里拿真的 Vue 3 模板编译器把 static/index.html 编译一遍:
  *   · 编译不过 → 模板有语法错(页面会白屏) → 直接判失败
  *   · 编译过了 → 在 AST 上断言结构:
- *       - 表格 7 列, 展开行的 colspan 也是 7
+ *       - 表格 9 列(# / SN / 人员 / 开始时间 / 耗时 / 状态 / 通过·已测 /
+ *         未测 / PDF), 展开行的 colspan 也是 9
+ *         (2026-11-20: 「未测」列是 §8.2.6 / D17 加的 —— D16「传哪一份由
+ *          操作者自己选」的前提是操作者**看得见这一轮少测了几项**)
+ *         ⚠️ 2026-11-17: 这一轮里列数来回动过 —— 加了「人员」列(+1),
+ *         「SN」列撤过(-1)又加回来了 ⇒ 净结果 8 列。**撤 SN 的那个理由只对
+ *         「按 SN 搜」成立**: 按手册「一根盘配一块板」⇒ 每行的 SN 都是同一个
+ *         值 ⇒ 搜它等于「全中」或「全不中」; **但列留着好看, 还能看出返修换过
+ *         主板**。
+ *         ⚠️ ⚠️ **2026-11-17 又核过一遍: 「一根盘配一块板」只是产线新盘的用法,
+ *         **不是铁律** —— 开发/实验用的盘会在多块板之间流转(实测这根盘的
+ *         logs/server.log 里有**三个** SN)⇒ **盘上的历史确实会混进别的板的
+ *         记录**, 「按 SN 搜」在那种盘上是有用的。⇒ 撤搜索框是**界面清爽**
+ *         的取舍, 不是「搜不到东西」的技术必然 —— 想加回来随时能加。
  *       - `<template v-for>` 里, 数据行后面**紧跟着**就是展开行
  *       - 详情块在**表格里面**(就地展开), 不在表格后面(挂最底下)
  *
@@ -181,7 +194,7 @@ function isUnder(node, ancestor) {
     return false;
 }
 const colCount = ths.length;
-check(colCount === 7, `表格是 7 列`, colCount);
+check(colCount === 9, `表格是 9 列`, colCount);
 
 const tbodyHit = table && all.find(h => h.node.tag === 'tbody' && h.parent === table);
 const tbody = tbodyHit && tbodyHit.node;
@@ -193,8 +206,10 @@ const forTpl = tbody && tbody.children.find(
 check(!!forTpl, 'tbody 里有一个 <template v-for>');
 if (forTpl) {
     const vfor = dirText(forTpl, 'for');
-    check(vfor && vfor.includes('history'),
-          'v-for 遍历的是 history', String(vfor));
+    // ⚠️ 2026-11-17: 筛选框撤了 ⇒ 遍历的就是**全部**历史 `history`
+    //   (原来遍历的是 filteredHistory = 筛过的那一份)。
+    check(vfor && vfor.includes('history') && !vfor.includes('filteredHistory'),
+          'v-for 遍历的是全部历史 history(筛选框已撤)', String(vfor));
     // Vue 3 要求 key 挂在 <template v-for> 上, 不能挂在它的孩子上
     const key = directive(forTpl, 'bind', 'key');
     check(!!key, '<template v-for> 上挂了 key (Vue 3 的要求)');

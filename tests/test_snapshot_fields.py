@@ -22,7 +22,19 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# ⚠️ **把数据根指到临时目录**(2026-11-20 第四轮复查补上)——
+#   这个文件以前**没设 `AGING_DATA_DIR`** ⇒ 它的数据根 = **仓库根**
+#   ⇒ 「不写生产库」这件事**全靠假库假导出撑着** ⇒ 将来 `_run_tests_body`
+#   里新增任何一条写路径(哪怕是 `clock` 的某个开关被打开), 第一个落地点
+#   就是**仓库自己的 `reports/history.db` / `reports/pdf/`**。
+#   ⇒ 改成「靠隔离」, 不只靠假件。
+from tests._tmp import mkdtemp
+
+os.environ["AGING_DATA_DIR"] = mkdtemp(prefix="aging-snapshot-")
+
 from server import runner as R
+from server.boot_evidence import current_boot_id as _current_boot_id  # noqa: E402
+_BOOT_ID = _current_boot_id()
 from server.tests.base import TestCase, TestResult, TEST_REGISTRY
 
 FAILS = []
@@ -57,6 +69,20 @@ class FakeDb:
 
     @staticmethod
     async def set_pdf_path(*a, **k): pass
+
+    # ⚠️ **这个方法以前是缺的**(2026-11-20 第四轮复查补上)——
+    #   runner 在**重测合并**那条路上会调它 ⇒ 假库没这个方法 ⇒ 打印一行
+    #   `AttributeError: type object 'FakeDb2' has no attribute
+    #   'get_result_attempts'` ⇒ **噪音** ⇒ 让人分不清「这个文件本来就红」。
+    @staticmethod
+    async def get_result_attempts(*a, **k): return {}
+
+    # ⚠️ **这个方法也是缺的**(2026-11-24 第七轮复核补上)——
+    #   补测那道闸要问「这是不是当轮」(库里最近跑的那一轮是谁)⇒ 假库
+    #   没这个方法 ⇒ 闸门 **fail-closed**(拦住补测)⇒ 这个测试(测的是
+    #   「mini 队列只含重测的那几项」)会被**误伤**。
+    @staticmethod
+    async def latest_root_run_id(*a, **k): return 120
 
 
 class FakeReport:
@@ -101,7 +127,33 @@ def install(*pairs):
         TEST_REGISTRY[n] = mk(n, d)
 
 
+def _snapshot(rn):
+    """取快照 —— **崩了也要说人话, 不许把整个文件带崩**。
+
+    ⚠️ **为什么要有这个**(2026-11-20 第四轮复查)—— 原来这里直接
+       `rn.snapshot()` ⇒ 变异把 runner 的 `summary` 属性整个去掉时,
+       它抛 `AttributeError` ⇒ **本文件从这一行往后全部不跑** ⇒
+       前面①~⑥的断言虽然打过, 后面的证据**全丢了**。
+       ⇒ 现在包一层: 抛了就记一条失败, 后面**继续跑**。
+    """
+    try:
+        return rn.snapshot()
+    except Exception as e:                # noqa: BLE001
+        check(False, "snapshot() 不许抛异常(界面整个挂不起来)", e)
+        return {}
+
+
 async def main():
+    # ⚠️ **先探一下「开跑前取快照」** —— 万一 runner 少了哪个属性, 这里
+    #   抛异常的话, 后面每一个断言都跑不到 ⇒ 回归脚本会「崩了」而不是
+    #   「变红」⇒ 那样就看不出是**哪一条**被改坏了(2026-11-20 复查)。
+    try:
+        _s0 = R.TestRunner().snapshot()
+        check(isinstance(_s0, dict),
+              "开跑前取快照得出一个字典(界面连页面都起不来)")
+    except Exception as e:                # noqa: BLE001
+        check(False, "开跑前取快照不许抛异常(界面整个挂不起来)", e)
+
     print("【1】snapshot() 必须带齐 test_queue / pdf_path / sn / error")
     install(("memory", "内存"), ("emmc", "EMMC"), ("cpu", "CPU"))
 
@@ -113,7 +165,7 @@ async def main():
     rn.pdf_path = "/reports/pdf/SN-TEST-0001_20261026_092509.pdf"
     rn.run_error = "KeyError('x')"
 
-    s = rn.snapshot()
+    s = _snapshot(rn)
     for f in ("test_queue", "pdf_path", "sn", "error"):
         check(f in s, f"snapshot 里有 {f}")
     check(s["test_queue"] == ["memory", "emmc", "cpu"],
@@ -124,7 +176,7 @@ async def main():
 
     # 队列得是**副本** —— 快照返回后 runner 还会往队列里加东西的话,
     # 已经发出去的快照会被偷偷改掉(前端拿到的列表会跟别的连接看到的不一样)。
-    s2 = rn.snapshot()
+    s2 = _snapshot(rn)
     s2["test_queue"].append("篡改")
     check(rn.test_queue == ["memory", "emmc", "cpu"],
           "test_queue 是副本, 改快照改不到 runner", rn.test_queue)
@@ -177,6 +229,9 @@ async def main():
                         "cpu": {"enabled": True},
                     },
                     "project_root": "",
+                    # ⚠️ **开机 ID**(2026-11-23): 父轮带上开机 ID ⇒ 补测
+                    #   闸门认得出「板子没重启过」⇒ 不会按「老记录」拦住。
+                    "boot_id": _BOOT_ID,
                 },
             }
 
@@ -217,7 +272,7 @@ async def main():
     rn5.run_config = {}
     await rn5._export_pdf({"passed": 1, "failed": 0})
     check(rn5.pdf_path == "/fake/report.pdf", "runner 上记下了导出路径", rn5.pdf_path)
-    check(rn5.snapshot()["pdf_path"] == "/fake/report.pdf",
+    check(_snapshot(rn5)["pdf_path"] == "/fake/report.pdf",
           "快照里带上了 pdf_path")
     check(FakeReport.calls == 1, "确实调了一次导出")
 
@@ -241,7 +296,62 @@ async def main():
           "推了一条 report_failed", [e["type"] for e in evs])
     R.report = FakeReport
 
-    print("\n" + ("全部通过" if not FAILS else f"有失败项 ({len(FAILS)})"))
+    print("\n【7】快照必须带着这一轮的 summary(界面那句「未测 N 项」靠它)")
+    # 病根: runSummary 以前**只在 run_finished 那条 WS 消息里赋值** ⇒
+    # 工人一按 F5 / 一重连, 「这一轮未测了 N 项」就没了 ⇒ 而 D16 恰恰
+    # 是要操作者「看着未测了几项」再决定传哪一份 ⇒ 刷新一下就把这个
+    # 提示弄丢, 正是它要防的事。修法: 快照里带上 summary。
+    rn7 = R.TestRunner()
+    check("summary" in _snapshot(rn7),
+          "快照里**有这个键**(哪怕还没跑完)")
+    check(_snapshot(rn7)["summary"] is None,
+          "还没开跑 ⇒ summary 是 None(不是空字典 —— 空字典会被前端当成"
+          "「有数据但全是 0」)", _snapshot(rn7)["summary"])
+
+    # 异常收尾(没勾任何项)—— 这一条最容易漏: 异常路径也得让快照带着 summary
+    rn8 = R.TestRunner()
+    rn8.run_id = 130
+    await rn8._run_tests_body([], {"tests": {}}, False)
+    check(rn8.summary is not None,
+          "异常收尾之后 runner 上记住了 summary", rn8.summary)
+    check(_snapshot(rn8).get("summary") is not None,
+          "异常收尾之后快照里带着 summary")
+    check(_snapshot(rn8)["summary"].get("planned") == 0,
+          "summary 里的数字是这一轮真算出来的", _snapshot(rn8)["summary"])
+
+    # 正常收尾: **真跑一遍**收尾路径(全假: 假库 / 假导出)⇒ 验证
+    # 「summary 记在 runner 上 ⇒ 快照带得出去」这一整条链。
+    # ⚠️ 跑的是 `_run_tests_body`(不经过 `_run_tests` 那层护栏)⇒
+    #    不会去建 ItemMarker(那个要往盘上写现场记录)⇒ 不碰生产盘。
+    class T2(TestCase):
+        pass
+    T2.name, T2.display_name = "memory", "内存"
+
+    async def _run_ok(self, ctx):
+        return TestResult(status="passed")
+    T2.run = _run_ok
+
+    rn9 = R.TestRunner()
+    rn9.run_id = 131
+    rn9.sn = "SN-TEST-0001"
+    rn9.run_config = {"tests": {"memory": {"enabled": True}}, "project_root": ""}
+    cfg9 = {"tests": {"memory": {"enabled": True}}, "project_root": "", "order": None}
+    await rn9._run_tests_body([("memory", T2)], cfg9, False)
+    check(rn9.summary is not None,
+          "正常收尾之后 runner 上记住了 summary", rn9.summary)
+    check((rn9.summary or {}).get("passed") == 1,
+          "记住的是**这一轮真算出来的** summary", rn9.summary)
+    s9 = _snapshot(rn9)
+    check(s9.get("summary") == rn9.summary,
+          "快照里带的就是这一轮那个 summary", s9.get("summary"))
+
+    # ⚠️ **把条数一起打出来** —— 文档里写着「本文件 N 项」⇒ 数字要能
+    #   **自动核对**(别的测试文件都是这个格式)⇒ 少一个数字, 文档就慢慢对不上。
+    print("\n" + ("全部通过 (%d 项)" % PASSES if not FAILS
+                  else f"有失败项 ({len(FAILS)}) / 共 {PASSES + len(FAILS)} 项"))
+    if FAILS:
+        for f in FAILS:
+            print("   · " + f)
     return 0 if not FAILS else 1
 
 

@@ -67,7 +67,7 @@ const MUTATIONS = [
             <div class="boot-fallback-emoji">🖥️</div>
             <h1>界面没能加载出来</h1>
             <p class="boot-fallback-msg">
-                后台服务是好的(健康检查能通), 挂掉的是**界面**这一层。
+                后台服务是好的(健康检查能通), 挂掉的是<b>界面</b>这一层。
             </p>
             <p class="boot-fallback-reason boot-reason-vue">
                 界面框架文件(static/vue.global.prod.js)没找到 —— 多半是 U 盘里的
@@ -78,7 +78,7 @@ const MUTATIONS = [
                 文件不完整。
             </p>
             <p class="boot-fallback-hint">
-                这**跟板子合不合格没关系** —— 界面没起来的时候测试还没开始跑,
+                这<b>跟板子合不合格没关系</b> —— 界面没起来的时候测试还没开始跑,
                 盘上的历史记录和报告都不受影响。<br>
                 服务是好的, 重新打开界面就行; 还是不行就换一根完整的盘。
             </p>

@@ -27,7 +27,7 @@ const vm = require('vm');
 const APP_JS = process.env.AGING_APP_JS
     || path.join(__dirname, '..', 'static', 'app.js');
 
-function makeVue(grab, sockets, mount) {
+function makeVue(grab, sockets, mount, counters) {
     return {
         createApp(options) {
             return {
@@ -52,7 +52,10 @@ function makeVue(grab, sockets, mount) {
                 if (r && typeof r.catch === 'function') r.catch(() => {});
             } catch (e) { /* 启动失败不该让用例炸掉 */ }
         },
-        nextTick: () => Promise.resolve(),
+        // ⚠️ **nextTick 要数一数** (2026-11-17): 日志框的滚动改成了「合批」
+        //   (一帧只滚一次)⇒ 要证明「一批日志行只排了一次滚动」, 就得数
+        //   nextTick 被调了几次 ⇒ 这里记个计数, 由 loadApp 挂到 app 上。
+        nextTick: () => { counters.nextTick++; return Promise.resolve(); },
     };
 }
 
@@ -70,6 +73,8 @@ function loadApp(opts) {
     const src = fs.readFileSync(APP_JS, 'utf8');
     let app = null;
     const sockets = [];
+    /* 每个 app 实例一份计数 (状态互不干扰)。 */
+    const counters = { nextTick: 0 };
     /* ⚠️ **系统时钟可以在这儿换掉** (opts.dateNow) —— 产线板子的系统时钟
      *    被硬复位后退回几十天前, 前端要是拿它去减后端的推算时间戳, 读秒
      *    就是「整轮 00:00:00」或「2 个多小时」(2026-11-06 实测)。
@@ -81,7 +86,7 @@ function loadApp(opts) {
         ? class extends Date { static now() { return opts.dateNow(); } }
         : Date;
     const ctx = {
-        Vue: makeVue((a) => { app = a; }, sockets, opts.mount),
+        Vue: makeVue((a) => { app = a; }, sockets, opts.mount, counters),
         // window / document 只提供 app.js 在**启动流程**里用到的那几个空壳方法
         // (addEventListener / visibilitychange) —— 少了它们, onMounted 会在
         // 第一行就抛, 后面的 loadConfig / connectWS 全都跑不到。
@@ -117,6 +122,8 @@ function loadApp(opts) {
     if (!app) throw new Error('setup() 没跑起来');
     app.__sockets = sockets;
     app.__alerts = ctx.__alerts;
+    /* nextTick 调用次数 —— 用来看「有没有逐行重排」。 */
+    app.__nextTickCount = () => counters.nextTick;
     return app;
 }
 

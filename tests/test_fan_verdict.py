@@ -235,12 +235,18 @@ async def case7():
 # ── ③ 轮级连带效果 (§9.2) ─────────────────────────────────────
 
 def case8():
-    print("\n【8】连带效果: 风扇记 skipped → 不计入 total, 轮级口径不受影响")
+    print("\n【8】连带效果: 风扇记 skipped → 不计入 total, 但轮级结论降为 partial")
     # §9.2 的表: skipped 不计入 total, 也不计入 passed/failed/error
     summary = {"total": 9, "passed": 9, "failed": 0, "error": 0,
                "skipped": 1, "not_run": 0, "planned": 10}
-    check(decide_run_status(summary) == "passed",
-          "其余 9 项都过 → 轮级判 passed (skipped 不拉低通过率)",
+    # ⚠️ 2026-11-13 起: skipped **不计入通过率**(分母不变), 但**轮级结论**要降:
+    #    「测过的都过了」≠「所有项目都测过了」—— 报告上写着「整体通过」,
+    #    收货的人会以为全都测过了(用户原话)。
+    #    ⚠️ 也**不是** failed —— 跳过多半是环境原因(这板子没风扇),
+    #    不是板子的锅 ⇒ 不拿它判板子不合格(误杀好板)。
+    check(decide_run_status(summary) == "partial",
+          "其余 9 项都过, 但有 1 项没测 → 轮级判 partial"
+          "(不是 passed, 也不是 failed)",
           decide_run_status(summary))
     # 一项都没执行 → 不得判 passed
     all_skip = {"total": 0, "passed": 0, "failed": 0, "error": 0,

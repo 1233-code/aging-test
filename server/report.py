@@ -24,13 +24,18 @@ DejaVu Sans **一个 CJK 字形都没有**(`fc-list ':charset=5de5'` 查不到)�
 PDF 失败不阻断) —— 本模块不吞异常, 也不用"空字符串代表失败"那种
 要靠约定才能懂的返回值。
 
-**本模块不删任何文件。** 半成品 PDF 一律写到 `reports/pdf/.staging-*` 这种
+**本模块不删任何正式文件。** 半成品 PDF 一律写到 `reports/pdf/.staging-*` 这种
 点开头的临时名, 只有验过 CJK 之后才 `os.replace` 成正式名。宁可让一次失败
 留下一个隐藏的 `.staging-*.pdf` 垃圾, 也不要出现"删掉了归档目录里某个
 看起来像正式报告的 PDF"这种代码 —— 后者出了事没人查得清。
+⚠️ **唯一的例外** (2026-11-16): 导出失败时, 把**这一行刚建的那个**
+`.staging-*.pdf` 删掉(`_discard_staging`)—— 它只删这一个文件, 不扫目录、
+不按通配符删 ⇒ 碰不到任何归档文件; 而不删它 ⇒ 每失败一次留一个垃圾,
+盘(就那么大)慢慢被占满。
 """
 import asyncio
 import decimal
+import json
 import math
 import os
 import re
@@ -69,20 +74,129 @@ EXPORT_TIMEOUT_SEC = 90
 #: 明确这轮能不能放行。
 STATUS_CONCLUSION = {
     "passed": "✅ 已测项目全部通过",
-    "failed": "❌ 存在失败/错误项 —— 不合格, 需返修",
+    # ⚠️ **有未测项**(2026-11-13 用户提的): 「测过的都过了」**不等于**
+    #    「所有项目都测过了」—— 收货的人只看这一句 ⇒ 结论不许再写「通过」。
+    # ⚠️ **别在这句里写 markdown 星号** (2026-11-16): 这句话**原样**进
+    #    PDF(模板是 HTML, 不跑 markdown)和 U 盘上的 INDEX.csv(纯文本)
+    #    ⇒ 写了 `**` 纸上就印出两颗星号。强调靠「措辞」不靠星号。
+    "partial": "⚠ 有未测项 —— 已测的项都通过了, 但不能说所有项目都测过了;"
+               "需重测这些未测项",
+    "failed": "❌ 存在失败项 —— 不合格, 需返修",
+    # ⚠️ **「没通过」这一档里其实有两种东西**(2026-11-16 复查出来的):
+    #   · failed = 设备**真的没过** ⇒ 不合格, 要返修;
+    #   · error  = 这一项**没测成**(工具缺失/环境问题) ⇒ 结果不作数,
+    #              **不代表板子不合格**(项目规矩: 误杀好板 > 漏判边缘板)。
+    # 以前两样都用同一句「存在失败/错误项 —— 不合格, 需返修」⇒ 一轮里
+    # 只有「工具没装」这种**跟板子无关**的问题, 报告上却写着「不合格,
+    # 需返修」⇒ 好板子被送去修 ⇒ 这就是**误杀**。
+    "failed_measure_only": "❌ 存在没测成的项 —— 测不成不作数(不代表板子不合格), "
+                           "需查清原因后重测",
     "error": "⚠ 本轮异常终止 —— 结果不作数, 需重跑",
     "skipped": "⏭ 本次未实际执行任何测试项 —— 不构成合格判定",
     "stopped": "🛑 用户中途停止 —— 已完成的项按自身判定, 未跑的不算数",
 }
 
 
-def status_conclusion(status: str) -> str:
-    """轮级状态的中文结论(认不出来就把原状态词原样返回)。"""
+def status_conclusion(status: str, failed: int = 0, error: int = 0) -> str:
+    """轮级状态的中文结论(认不出来就把原状态词原样返回)。
+
+    `failed` / `error` 是这一轮的**失败项数**和**没测成项数** ——
+    给了才能把「设备没过」和「这一项没测成」分开说(见 STATUS_CONCLUSION
+    里 failed_measure_only 那条的说明)。**没给**(老调用方)就退回原来
+    那句笼统的结论。
+    """
+    if status == "failed" and failed <= 0 and error > 0:
+        return STATUS_CONCLUSION["failed_measure_only"]
     return STATUS_CONCLUSION.get(status, status or "")
+
+
+#: 整轮状态的**严重程度**排序 —— 复核时**只往严的一边改**。
+#:   skipped(一项没测) < passed(都过了) < partial(有未测项)
+#:   < stopped(整轮没跑完) < failed(有失败/没测成的项)
+_STATUS_SEVERITY = {
+    "skipped": 0,
+    "passed": 1,
+    "partial": 2,
+    "stopped": 3,
+    "failed": 4,
+}
+
+
+def summary_from_results(results: list) -> dict:
+    """按**逐项结果**重算一遍 summary —— 跟 runner / recompute_run 同一套口径。
+
+    ⚠️ 「同一套口径」的意思是: 用 `db.decide_run_status` 判状态, 这里只负责
+       把计数凑齐(total / passed / failed / error / skipped / not_run /
+       aborted)。别处各数各的 ⇒ 报告上的数字和结论会跟界面打架。
+    """
+    counts = {"passed": 0, "failed": 0, "error": 0,
+              "skipped": 0, "not_run": 0, "aborted": 0}
+    for r in (results or []):
+        st = (r.get("status") or "")
+        if st in ("passed", "failed", "error"):
+            counts[st] += 1
+        elif st == "skipped":
+            counts["skipped"] += 1
+            metrics = r.get("metrics") or {}
+            if isinstance(metrics, str):
+                try:
+                    metrics = json.loads(metrics)
+                except (ValueError, TypeError):
+                    metrics = {}
+            if (metrics or {}).get("skipped_reason") == "aborted_by_user":
+                counts["aborted"] += 1
+        elif st == "stopped":
+            counts["not_run"] += 1
+        # 'running' / 'pending' 不是结论 —— 不落进任何一档
+    summary = dict(counts)
+    summary["total"] = counts["passed"] + counts["failed"] + counts["error"]
+    return summary
+
+
+def recheck_run_status(run: dict, results: list) -> str:
+    """按逐项结果**复核**整轮状态 —— 只往严的一边改, 不往松的一边改。
+
+    为什么要有这道复核(2026-11-16 复查出来的):
+        整轮状态是**跑完那一刻**算出来存进库的。后来重测合并、手工重导、
+        中途崩了, 库里那个 status 就可能跟**逐项结果**对不上
+        ⇒ 报告顶上印「整体通过」, 下面逐项却有红的 ⇒ 纸上自己打架
+        ⇒ 收货/质检的人**只看结论那一句** ⇒ 假通过比误杀还难查。
+
+        ⇒ 用**同一个** `db.decide_run_status` 按逐项结果重算一遍,
+          然后**取更严的那个**:
+            · 存的是 passed、重算出来 partial/stopped/failed ⇒ 改成重的
+              (「有未测项就不许写整体通过」; 有失败项更不许写通过);
+            · 存的是 failed、重算出来 passed ⇒ **不改**
+              (静默的「通过」比明确的「失败」危害大得多; 库里那个状态
+               是那一刻的证据, 复核不该把它抹掉)。
+    """
+    stored = ((run or {}).get("status") or "").strip()
+    if not results:
+        return stored
+    from .db import decide_run_status        # 局部导入: 免得跟 db 互相导入
+    recomputed = decide_run_status(summary_from_results(results))
+    if _STATUS_SEVERITY.get(recomputed, -1) > _STATUS_SEVERITY.get(stored, -1):
+        return recomputed
+    return stored
 
 
 class ReportError(RuntimeError):
     """导出失败。调用方负责降级(§8.2: 不阻断测试结果)。"""
+
+
+def _plain(text) -> str:
+    """把 markdown 星号去掉 —— 这些字**原样**印在纸上。
+
+    报告模板是 **HTML**, **不跑 markdown** ⇒ 源码里写 `**强调**`, 纸面上
+    就是**两颗星号**(2026-11-16 复查发现的: U 盘 INDEX.csv 那边是纯文本,
+    同样原样印)。
+    ⇒ 在**渲染的边界上**统一去掉: 我们自己写的诊断结论/失败原因, 星号
+    本来就不影响意思(那些句子本来就是给人读的整句话)。
+    ⚠️ **只对「我们自己写的文字」用** —— 日志正文是工具的原样输出, 不许动。
+    """
+    if not text:
+        return ""
+    return str(text).replace("**", "")
 
 
 # ==================== chromium ====================
@@ -327,7 +441,7 @@ def render_html(run: dict, results: list, filename: str = "",
             "status": r.get("status") or "pending",
             "duration": _fmt_dur(r.get("duration_sec")),
             "metrics": _metric_views(r.get("metrics") or {}),
-            "error": r.get("error"),
+            "error": _plain(r.get("error")),
             # §7.7「第 N 次测试通过」: 这一项试了几次(1 = 首测)。
             "attempt": r.get("attempt") or 1,
             # 这一项另有一轮重测的日志(在「重测日志附录」那一节里)。
@@ -398,22 +512,25 @@ def render_html(run: dict, results: list, filename: str = "",
     if died_in_item_key == "cpu" and died_hard_reset:
         state = boot_evidence_mod.cpu_evidence_state(run.get("id"))
         if state == boot_evidence_mod.CPU_EVIDENCE_EMPTY:
+            # ⚠️ **别在这几句里写 markdown 星号**(2026-11-16): 这段文字
+            #   **原样**印在 PDF 上(模板是 HTML, 不跑 markdown)⇒ 写了 `**`
+            #   纸上就印出两颗星号。强调靠「措辞」不靠星号。
             if cpu_death_summary:
                 cpu_death_summary += (
                     "\n\n⚠ 加压过程本来每一刻都有记录(每 200 毫秒一行), "
-                    "但那个记录文件**一个字节都没有** —— 板子被硬复位时, "
-                    "还没来得及写进存储的那几行**跟着内存一起没了**。"
-                    "⇒ 上面这句结论是从**上一次启动的日志**里读出来的, "
+                    "但那个记录文件一个字节都没有 —— 板子被硬复位时, "
+                    "还没来得及写进存储的那几行跟着内存一起没了。"
+                    "⇒ 上面这句结论是从上一次启动的日志里读出来的, "
                     "不是从记录本身。"
                 )
             else:
                 cpu_death_summary = (
-                    "板子死在 CPU 加压这一项上, 但**死在几线程这次也没读出来** "
+                    "板子死在 CPU 加压这一项上, 但死在几线程这次也没读出来 "
                     "—— 加压过程本来每一刻都有记录(每 200 毫秒一行), "
-                    "那个记录文件**存在, 却一个字节都没有**(板子被硬复位时, "
+                    "那个记录文件存在, 却一个字节都没有(板子被硬复位时, "
                     "还没写进存储的那几行跟着内存一起没了); 上一次启动的日志里"
                     "也读不到 `stress-ng --cpu N` ⇒ 这一轮只能确定"
-                    "「板子死在 CPU 加压这一项上」, 死在几线程**不知道**。"
+                    "「板子死在 CPU 加压这一项上」, 死在几线程不知道。"
                 )
 
     # 「未测项」= skipped(用户主动跳/环境原因) + stopped(中途停止没跑到)。
@@ -421,6 +538,41 @@ def render_html(run: dict, results: list, filename: str = "",
     # 人工确认能不能放行 —— 只列 skipped 会漏掉"中途停止"那批, 纸面上
     # 看上去就像"这轮全测了", 而实际上有一半的项压根没跑。
     not_tested_cases = [c for c in cases if c["status"] in ("skipped", "stopped")]
+
+    # 「没通过」的那几项 = failed(没通过) + error(这一项**没测成**, 工具缺失
+    # 之类)—— 两者对工人来说**同样**是「这一项没过, 得去查」⇒ 一并挑出来。
+    # ⚠️ 2026-11-13 用户提的: 「有失败项的时候也需要这样提醒没通过, 让工人
+    #    检查挑出来检查一下」⇒ 报告顶上要有一块**点名是哪几项**的横幅。
+    failed_cases = [c for c in cases if c["status"] in ("failed", "error")]
+
+    # ⚠️ **「没通过」这一档里其实有两种东西**(2026-11-16 复查出来的):
+    #   · failed = 设备**真的没过** → 让工人查设备(是设备还是工位/接线);
+    #   · error  = 这一项**没测成**(工具缺失/环境问题) → 查工具, 处理完重测。
+    # 提示词不能一律说「逐项检查设备」—— 对「没测成」的项说「检查设备」,
+    # 等于把**跟板子无关**的问题算到板子头上 ⇒ 好板子被误判不合格。
+    # ⇒ 提示词按这两种分开写(报告顶上那块横幅 + 界面那块红卡片)。
+    failed_only_cases = [c for c in cases if c["status"] == "failed"]
+    error_only_cases = [c for c in cases if c["status"] == "error"]
+
+    # 整轮的中文结论 —— 报告 PDF 和 U 盘 INDEX.csv **共用这一句**。
+    # 「只有没测成的项」跟「有真的失败项」要说不同的话(见 status_conclusion)。
+    #
+    # ⚠️ **2026-11-16 加一道复核**: 库里那个整轮状态是**跑完那一刻**算的,
+    #   后来重测合并/手工重导可能让逐项结果变了 ⇒ 结论跟逐项对不上
+    #   ⇒ 报告顶上写「整体通过」而下面有红的 ⇒ 纸上自己打架。
+    #   ⇒ 按逐项结果**重算一遍**, 只往严的一边改(见 recheck_run_status)。
+    stored_status = (run.get("status") or "").strip()
+    run_status = recheck_run_status(run, results)
+    if run_status != stored_status:
+        print(f"[report] ⚠ 整轮状态跟逐项结果对不上: 库里「{stored_status}」"
+              f"⇒ 报告按「{run_status}」印(只往严的一边改)", flush=True)
+        run = dict(run)
+        run["status"] = run_status
+    conclusion = status_conclusion(
+        run_status,
+        failed=summary.get("failed", 0) or 0,
+        error=summary.get("error", 0) or 0,
+    )
 
     # ── 日志附录: **每一项的完整日志** (§8.2「全量测试日志」) ──
     #
@@ -592,8 +744,15 @@ def render_html(run: dict, results: list, filename: str = "",
         summary=summary,
         # 轮级状态的中文结论 —— 唯一出处(报告 PDF 和 U 盘 INDEX.csv 共用)
         status_conclusion=STATUS_CONCLUSION,
+        # ⚠️ 这一轮**整轮**的结论(已按「有真失败」/「只有没测成的」分过)
+        conclusion=conclusion,
         cases=cases,
         not_tested_cases=not_tested_cases,
+        # 「没通过」的那几项(见上面 failed_cases 的说明)
+        failed_cases=failed_cases,
+        # ⚠️ 再分两拨: 设备真的没过的 vs 这一项没测成的(提示词不一样)
+        failed_only_cases=failed_only_cases,
+        error_only_cases=error_only_cases,
         config_items=config_items,
         full_log=full_log,
         retest_log=retest_log,
@@ -605,11 +764,19 @@ def render_html(run: dict, results: list, filename: str = "",
         #   原始数据照旧落盘、照旧参与判定, 只是**不印在报告上**;
         #   报告上留的是 `cpu_death_summary`(读得懂的结论)。
         # §9.3.4 时钟推算值横幅 —— 纸面归档的人得知道这批时间戳不能当准点用
-        clock_skew=clock_skew,
+        # ⚠️ **2026-11-16**: 走 `_plain` ⇒ 去掉 markdown 星号(报告是 HTML,
+        #   **不跑 markdown** ⇒ 星号会变成纸上的两颗星号)。
+        #   旁挂文件是**我们自己写的**文字 ⇒ 允许去星号(日志正文才不许动)。
+        clock_skew=_plain(clock_skew),
         has_clock_skew=bool(clock_skew),
+        # ⚠️ 2026-11-18: 这一轮**中途时钟被校正过** ⇒ 一句**中性**说明。
+        #   不是告警(轮内时间戳/总耗时本来就不受影响)⇒ 单独用中性框,
+        #   **不许**套 .warn-box 的橙底红字(那会把中性说明读成「这轮出事了」)。
+        clock_note=_plain(summary.get("clock_note") or ""),
+        has_clock_note=bool(summary.get("clock_note")),
         died_in_item=died_in_item,
         died_hard_reset=died_hard_reset,
-        cpu_death_summary=cpu_death_summary,
+        cpu_death_summary=_plain(cpu_death_summary),
         has_cpu_death_summary=bool(cpu_death_summary),
         started_at=_fmt_time(started),
         finished_at=_fmt_time(finished),
@@ -674,6 +841,20 @@ def _run_finished_ts(run: dict) -> float:
         return clock.now()
 
 
+def _kill_proc(proc) -> None:
+    """把 chromium 杀掉 —— 不留孤儿进程。
+
+    ⚠️ 2026-11-16: 以前只在**超时**那条路上杀进程。别的异常(服务被关、
+    事件循环取消、communicate 本身报错)会把 chromium **扔在那儿跑**
+    ⇒ 板上攒下一个个孤儿 chromium(吃内存、吃 CPU), 而且**日志上什么都
+    没有**。⇒ 任何异常都先杀再抛。
+    """
+    try:
+        proc.kill()
+    except (ProcessLookupError, OSError):
+        pass
+
+
 async def _print_pdf(chromium: str, html_path: Path, pdf_path: Path) -> None:
     """调 chromium headless 打印。失败抛 ReportError。"""
     cmd = [
@@ -710,6 +891,16 @@ async def _print_pdf(chromium: str, html_path: Path, pdf_path: Path) -> None:
             f"chromium 打印超时({EXPORT_TIMEOUT_SEC}s), 已终止。"
             "X server / 字体缓存异常时会出现这种情况"
         )
+    except BaseException:
+        # ⚠️ **别把 chromium 留下**(2026-11-16 复查) —— 上面那条只管超时。
+        #   别的异常(服务被关 / 任务被取消 / communicate 自己报错)会把
+        #   chromium **扔在那儿跑** ⇒ 板上攒孤儿进程, 日志上一个字都没有。
+        # ⇒ 杀掉再抛。
+        # ⚠️ 这里**不 await proc.wait()**: 万一是被取消(CancelledError),
+        #   在这里 await 会**立刻**再抛一次 CancelledError ⇒ 把原来的异常
+        #   盖掉。kill 之后进程马上就死, 回收交给 asyncio 的子进程看门狗。
+        _kill_proc(proc)
+        raise
     if proc.returncode != 0:
         raise ReportError(
             f"chromium 退出码 {proc.returncode}: "
@@ -778,13 +969,41 @@ async def export_pdf(run: dict, results: list, retest_runs: list = None,
                                      clock_skew=clock_skew),
                          encoding="utf-8")
 
-    await _print_pdf(chromium, html_file, staging)
+    try:
+        await _print_pdf(chromium, html_file, staging)
 
-    if not staging.exists() or staging.stat().st_size == 0:
-        raise ReportError(
-            f"chromium 报成功但没有产出文件: {staging} —— "
-            "别信它的退出码, 以文件为准"
-        )
-    verify_cjk(staging)      # ← 关键: 拦住「合法但全空白」的 PDF
-    os.replace(staging, pdf_path)
+        if not staging.exists() or staging.stat().st_size == 0:
+            raise ReportError(
+                f"chromium 报成功但没有产出文件: {staging} —— "
+                "别信它的退出码, 以文件为准"
+            )
+        verify_cjk(staging)      # ← 关键: 拦住「合法但全空白」的 PDF
+        os.replace(staging, pdf_path)
+    except Exception:
+        # ⚠️ 导出失败 ⇒ 把**自己刚建的**那个半成品删掉(见 `_discard_staging`
+        #   的说明: 只删这一个文件, 碰不到归档目录里的任何东西)。
+        #   不删的话, 每失败一次就在盘上留一个垃圾 —— 盘就那么大。
+        _discard_staging(staging)
+        raise
     return str(pdf_path)
+
+
+def _discard_staging(path: Path) -> None:
+    """把**自己刚建的**半成品 staging 文件删掉(导出失败时调)。
+
+    ⚠️ 本模块的规矩是「不删任何正式文件」(§8.2 —— 当年出过「删掉了归档
+    目录里某个看起来像正式报告的 PDF」的事故)。这里是**唯一的例外**, 而且
+    窄到不能再窄:
+      · 只删 `path` 这**一个**文件 —— 不扫目录、不按通配符删;
+      · 而且只在它的名字确实是 `.staging-*.pdf` 时才删 ⇒ 正式报告
+        (SN_时间戳.pdf)永远碰不到;
+      · 删不掉就算了(OSError 一律吞掉) —— 清垃圾失败不该掀翻收尾流程。
+    """
+    try:
+        name = path.name
+        if not (name.startswith(".staging-") and name.endswith(".pdf")):
+            return
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass

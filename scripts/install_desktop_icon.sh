@@ -38,18 +38,27 @@ echo "==> 桌面图标安装"
 echo "    源文件: $DESKTOP_FILE"
 echo ""
 
+# ⚠️ **Exec 要改写成本机路径** (2026-11-16 复查):
+#   仓库里那份 .desktop 的 Exec 写的是**开发机上的绝对路径**
+#   (/home/User/.claude/aging-test/start.sh) ⇒ 原样拷到别的机器上 ⇒ 工人
+#   点图标**一点反应都没有**(那个路径不存在)。
+#   ⇒ 装的时候按**本机**的 start.sh 路径改写 Exec。
+START_SH="$PROJECT_ROOT/start.sh"
+make_desktop() {   # $1=目标文件
+    sed "s|^Exec=.*|Exec=$START_SH start|" "$DESKTOP_FILE" > "$1"
+    chmod +x "$1"
+}
+
 # 1. 应用菜单 (~/.local/share/applications/)
 APPS_DIR="$HOME/.local/share/applications"
 mkdir -p "$APPS_DIR"
-cp "$DESKTOP_FILE" "$APPS_DIR/"
-chmod +x "$APPS_DIR/openclaw-aging-test.desktop"
+make_desktop "$APPS_DIR/openclaw-aging-test.desktop"
 echo "  ✓ 应用菜单: $APPS_DIR/openclaw-aging-test.desktop"
 
 # 2. 桌面 (~/.Desktop 或其他; 通过 xdg-user-dir 查)
 DESKTOP_DIR=$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")
 if [ -d "$DESKTOP_DIR" ]; then
-    cp "$DESKTOP_FILE" "$DESKTOP_DIR/"
-    chmod +x "$DESKTOP_DIR/openclaw-aging-test.desktop"
+    make_desktop "$DESKTOP_DIR/openclaw-aging-test.desktop"
     echo "  ✓ 桌面:    $DESKTOP_DIR/openclaw-aging-test.desktop"
 
     # 标记为可信任 (避免 GNOME 弹"未受信任的应用程序")

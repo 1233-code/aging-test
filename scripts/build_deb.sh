@@ -58,6 +58,12 @@
 #         · 本脚本**通篇没有 rm -rf / rm -f**(staging 用的是**带时间戳的
 #           新目录**, 每次都不跟上次撞)。
 set -eu
+# ⚠️ 2026-11-16 复查 (F): **加上 pipefail** —— 没有它, 管道的退出码只看
+#    **最后一段** ⇒ 前面几段失败会被静默吞掉。打包脚本最怕这个:
+#    `find ... | while read` 里 find 要是中途报错(权限/目录没了),
+#    文件就**少拷了几个**, 而打包照样「成功」⇒ 出来的镜像缺文件 ⇒
+#    换台设备就起不来(§4.1「镜像可搬迁」那条老坑)。
+set -o pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
@@ -210,6 +216,20 @@ VERSION="$(sed -n 's/^Version: *//p' deb/control)"
 PKG_NAME="$(sed -n 's/^Package: *//p' deb/control)"
 DEB_FILE="$OUT_DIR/${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
+# ── 同版本号重打包闸 (2026-11-16 复查) ────────────────────────────────
+# 病根: 同名包被**静默覆盖** ⇒ 仓库里那份换了, 产线上跑的那份还是旧的,
+#       两边对不上, 而且没人知道什么时候换的。
+# 现在: 同名包已经存在 ⇒ **停下来**, 旧包一个字节都不动。
+#       要重打同一个版本, 请把 deb/control 里的 Version 往上抬一位
+#       (版本号该跟着代码走 —— dpkg 的 revision 就是干这个的)。
+if [ -e "$DEB_FILE" ]; then
+    die "同版本号已经打过包了, 不静默覆盖:
+   $DEB_FILE 已存在 (版本 $VERSION)。
+   ⇒ 请把 deb/control 里的 Version 往上抬一位 (推荐 —— 版本号该跟着代码走);
+   ⇒ 或者换个输出目录: --out <别的目录>。
+   (dist/ 里那个旧包一律保留, 不会动它)"
+fi
+
 # ═════════════════════ ② 备工具 .deb ═════════════════════
 log "② 备系统工具 .deb (${#TOOL_PKGS[@]} 个工具 + ${#RUNTIME_PKGS[@]} 个运行时共享库)"
 if [ -z "$DEPS_DIR" ]; then
@@ -239,7 +259,7 @@ if [ ${#missing_deb[@]} -gt 0 ]; then
    在联网机器上 apt-get download ${missing_deb[*]} 后把 .deb 拷到 $DEPS_DIR"
 fi
 
-n_deb=$(ls "$DEPS_DIR"/*.deb 2>/dev/null | wc -l)
+n_deb=$(ls "$DEPS_DIR"/*.deb 2>/dev/null | wc -l || true)
 log "   工具 .deb 就位: $n_deb 个"
 
 # ═════════════════════ ③ 解包安全性闸 ═════════════════════
@@ -278,7 +298,7 @@ else
     mkdir -p "$WHEELS_STAGE"
     python3 "$PROJECT_ROOT/deb/collect_wheels.py" --out "$WHEELS_STAGE" \
         || die "收 wheel 失败 —— 见上面的报错"
-    n_whl=$(ls "$WHEELS_STAGE"/*.whl 2>/dev/null | wc -l)
+    n_whl=$(ls "$WHEELS_STAGE"/*.whl 2>/dev/null | wc -l || true)
     [ "$n_whl" -gt 0 ] || die "wheels 目录是空的"
     log "   wheel 就位: $n_whl 个"
 fi
@@ -309,7 +329,16 @@ copy_tree "$PROJECT_ROOT/static" "$PREFIX/static"
 #     崩因至今没查清的是「UI 上单独跑风扇测试」那件事, 不是这个脚本。
 #   其余几个是产线上真用得上的(装依赖 / 自检 / 桌面图标)。
 mkdir -p "$PREFIX/scripts"
-for s in check_deps.sh install_deps.sh install_desktop_icon.sh; do
+# ⚠️ **uninstall.sh 也在名单里**(2026-11-13) —— 装机时 postinst 把它装到
+#   /usr/local/sbin/aging-test-uninstall(**包外面** ⇒ purge 不会把它带走,
+#   它才能活到最后把剩下的事做完)。少它 = 界面上「删除应用」那个按钮
+#   点了没反应。
+# ⚠️ **clock_sync.sh 也在名单里**(2026-11-18) —— 装机时 postinst 把它装到
+#   /usr/local/sbin/aging-test-clock-sync(**包外面** ⇒ purge 不会把它带走),
+#   服务靠一条 sudoers 规则调它来**校系统时钟**(救 GNU `timeout` 那个坑)。
+#   少它 = 系统时钟校不了(轮内时间线照样兜着, 但 timeout 那个洞还在)。
+for s in check_deps.sh install_deps.sh install_desktop_icon.sh uninstall.sh \
+         clock_sync.sh; do
     [ -f "$PROJECT_ROOT/scripts/$s" ] && cp -p "$PROJECT_ROOT/scripts/$s" "$PREFIX/scripts/$s"
 done
 
@@ -357,15 +386,38 @@ chmod 0644 "$STAGING/DEBIAN/control" "$STAGING/DEBIAN/conffiles"
 # ═════════════════════ ⑧ dpkg-deb --build ═════════════════════
 log "⑧ dpkg-deb --build"
 mkdir -p "$OUT_DIR"
+# ⚠️ **先打在 build/ 里, 校验过了再进 dist/** (2026-11-16 复查):
+#   原来直接打进 dist/ ⇒ ① 打包中途失败 ⇒ dist/ 里躺着一个**半个包**
+#   (文件在、但不是完整的 deb); ② 校验没过 ⇒ 包还留在 dist/ 里, 看着挺像
+#   那么回事, 谁要是直接拿 dist/ 里最新的那个发出去, 就是发了个坏包。
+#   现在: **过了闸的包**才进 dist/。
+TMP_DEB="$PROJECT_ROOT/build/.deb-$TS.tmp"
 # --root-owner-group: 打包时统一算成 root:root —— 装机后代码就是 root 所有,
 # 工人只读; 不用 sudo 打包也能打出正确的属主。
-dpkg-deb --root-owner-group --build "$STAGING" "$DEB_FILE" >/dev/null \
-    || die "dpkg-deb --build 失败"
-log "   出了包: $DEB_FILE ($(du -h "$DEB_FILE" | cut -f1))"
+if ! dpkg-deb --root-owner-group --build "$STAGING" "$TMP_DEB" >/dev/null; then
+    # 半成品也不留在 build/ 里 —— 挪到 /tmp 备查(不删)。
+    if [ -e "$TMP_DEB" ]; then
+        mv "$TMP_DEB" "/tmp/aging-failed-build-$TS.deb" 2>/dev/null || true
+    fi
+    die "dpkg-deb --build 失败"
+fi
 
-# ═════════════════════ ⑨ 校验 ═════════════════════
+# ═════════════════════ ⑨ 校验 (先验, 后进 dist/) ═════════════════════
 log "⑨ 校验"
-bash "$PROJECT_ROOT/scripts/verify_deb.sh" "$DEB_FILE" || die "校验没过 —— 别发这个包"
+# verify_deb.sh 读的是**包里的元数据**(dpkg-deb -f), 不看文件名 ⇒
+# 拿这个临时文件验完全没问题。
+if ! bash "$PROJECT_ROOT/scripts/verify_deb.sh" "$TMP_DEB"; then
+    # 没过的包**不进 dist/** —— 挪到 /tmp 备查(不删)。
+    FAILED_DIR="/tmp/aging-failed-$TS"
+    mkdir -p "$FAILED_DIR"
+    mv "$TMP_DEB" "$FAILED_DIR/" 2>/dev/null || true
+    die "校验没过 —— 别发这个包。
+   没过的包**没有**进 dist/ (挪到 $FAILED_DIR 里备查了), dist/ 里只留过了闸的包。"
+fi
+
+# 校验过了才进 dist/ (名字是新的 —— 上面的闸已经保证了不覆盖旧包)
+mv "$TMP_DEB" "$DEB_FILE"
+log "   出了包: $DEB_FILE ($(du -h "$DEB_FILE" | cut -f1))"
 
 if [ "$KEEP_STAGING" = "0" ]; then
     # 不删, 挪到 /tmp —— 仓库里不留垃圾, 出问题也还能翻

@@ -52,8 +52,8 @@ MUTATIONS = [
     ),
     (
         "scripts/build_usb_image.sh",
-        """        | grep -v '/bin/python' | head -5)\"""",
-        """        | head -5)\"""",
+        """        | grep -v '/bin/python' | head -5 || true)\"""",
+        """        | head -5 || true)\"""",
         "闸门把 `bin/python3 -m uvicorn` 也当成 console script(误伤 ⇒ 又变回打不出镜像)",
     ),
     (
@@ -120,9 +120,14 @@ MUTATIONS = [
     ),
     (
         "scripts/build_usb_image.sh",
-        'cat > "$OUT_DIR/版本.txt" <<EOF',
-        'cat > /dev/null <<EOF',
-        "版本戳不生成(产线那边又分不清手上这根盘是哪一版)",
+        'log "   出厂兜底: 「死在加压途中 ⇒ 判 failed 不放行」',
+        'cat > "$OUT_DIR/版本.txt" <<EOF\n'
+        '老化测试 U 盘镜像 —— 版本戳\n'
+        '构建时间: $(date)\n'
+        'EOF\n'
+        'log "   出厂兜底: 「死在加压途中 ⇒ 判 failed 不放行」',
+        "**又往镜像里塞了一个「版本.txt」**(2026-11-16 用户定了: 盘上那几个 "
+        "txt 不需要, 用户知道怎么用就行, 不用管版本问题)",
     ),
     # ── 2026-11-10 新加的三道闸门(范围 1~8 这个事实散在三处)──────────
     (

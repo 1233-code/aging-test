@@ -461,6 +461,116 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
     color: #7a5800;
 }
 .env-note { display: block; color: #999; margin-top: 2px; }
+/* 中性说明条 (2026-11-18: 时钟被校正过) —— **不是告警**。
+   ⚠️ 别拿 .env-banner(红) 或 .env-banner.warn(橙) 挂中性说明 ——
+   那两种颜色在产线上分别意味着「设备不合格」和「有项没测成」,
+   挂一句中性说明只会让工人以为这一轮出事了。 */
+.env-banner.info {
+    border-left-color: #78909c;
+    background: #eceff1;
+    color: #37474f;
+}
+.env-banner.info .env-note { color: #546e7a; }
+
+/* ⚠️ 2026-11-13: 「有未测项, 请重测」这块**要做成一整块橙卡**。
+ * 病根: 原来它只是标题下面**一行小字**(env-banner) ⇒ 工人扫一眼就略过
+ * ⇒ 「让工人重测」这个信号等于没给(用户原话: 「我总感觉那个让工人重测的
+ * 信号不是太明显」)。
+ * ⇒ 整块橙底 + 左边一道粗橙条 + 标题大字, 三行: 结论 / 哪几项 / 口径。
+ * ⚠️ 用**橙**不用红: 红会被工人当成「设备不合格」(那是 failed 的颜色,
+ *    §8.2 的规矩), 而「没测」是**要补测**的意思。 */
+.untested-banner {
+    margin: 14px auto 4px auto;
+    max-width: 760px;
+    padding: 12px 16px;
+    text-align: left;
+    background: #fff3e0;
+    border: 1px solid #ef6c00;
+    border-left: 6px solid #ef6c00;
+    border-radius: 6px;
+    color: #7a3d00;
+}
+.untested-banner-t {
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1.5;
+    color: #e65100;
+}
+.untested-banner-names {
+    margin-top: 6px;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #8d4b00;
+}
+/* 口径那一行: 小字、灰一点 —— 它是**说明**, 不是信号本身。 */
+.untested-banner-note {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: #9a6a3a;
+}
+
+/* ⚠️ 2026-11-13: 「没通过」的那块卡片 —— 跟未测那块**同一个做法**,
+ * 但用**红色**: 「没通过」= 设备不合格(§9.1), 「未测」= 要补测 ⇒
+ * 两种颜色必须分开, 混了就成了吓人(§8.2 的规矩: 红色只给真故障)。 */
+.failed-banner {
+    margin: 14px auto 4px auto;
+    max-width: 760px;
+    padding: 12px 16px;
+    text-align: left;
+    background: #ffebee;
+    border: 1px solid #c62828;
+    border-left: 6px solid #c62828;
+    border-radius: 6px;
+    color: #8c1c13;
+}
+.failed-banner-t {
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1.5;
+    color: #c62828;
+}
+.failed-banner-names {
+    margin-top: 6px;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #8c1c13;
+}
+/* 口径那一行: 小字、淡一点 —— 它是**说明**, 不是信号本身。 */
+.failed-banner-note {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: #a45a52;
+}
+
+/* 「没通过」的红色小牌 —— 跟「未测」的橙牌区分开。 */
+.row-tag-failed {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: #c62828;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    vertical-align: middle;
+}
+
+/* 未测项那一行的「未测」徽标 —— 橙色小牌, 紧跟在项名后面。
+ * ⚠️ **不许用绿色**(绿色 = 「过了」的颜色), 也不许只用状态图标:
+ * 图标靠颜色辨认, 工人一扫就过去了; 一个带字的牌子才拦得住目光。 */
+.row-tag-untested {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: #ef6c00;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    vertical-align: middle;
+}
 
 .modal.is-alert { border-top: 4px solid #d32f2f; }
 .modal.is-alert h3 { color: #d32f2f; }
@@ -536,10 +646,25 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .status-stopped { color: #607d8b; font-weight: 500; }
 .status-error { color: #ef6c00; font-weight: 500; }
 .status-running { color: #1976d2; font-weight: 500; }
+/* ⚠️ **partial 和 skipped 原来根本没有颜色**(2026-11-16 复查):
+   历史页那一列是 `status-' + h.status` ⇒ 一轮「有未测项」的记录渲染出来
+   是**默认色(黑)**, 跟绿色的「整体通过」长得一模一样 ⇒ 工人在历史列表
+   里根本分不出「有未测项」和「全过」。
+   ⇒ 补上, 而且**颜色按家族来**(跟界面那两块卡片一个规矩):
+     · partial = 有未测项 ⇒ **橙色**(#ef6c00, 「要补测」那一族);
+     · skipped = 一项都没测 ⇒ 灰蓝(#607d8b, 跟「停止」一族)。
+   绿色(#2e7d32)只留给「全过」, 红色(#c62828)只留给「没通过」。 */
+.status-partial { color: #ef6c00; font-weight: 500; }
+.status-skipped { color: #607d8b; font-weight: 500; }
 
-/* ---- §2.2 SN 列 / §8.2 PDF 操作 ---- */
+/* ---- §8.2 PDF 操作 ---- */
+/* ---- §2.2 SN 列 ---- */
 /* SN 走等宽字体: 序列号里的 0/O、1/l 得分清, 用比例字体会看错一个字符就把
-   报告归档到另一台机器上。宽度限死 + 省略号, 完整值在 title 里。 */
+   报告归档到另一台机器上。宽度限死 + 省略号, 完整值在 title 里。
+   ⚠️ 2026-11-17: 这一列**中间撤过一次**(理由是「一根盘配一块板 ⇒ 每行的 SN
+   都一样」)⇒ 又**加回来了** —— **列留着好看**, 而且它是这一轮的追溯锚点。
+   撤掉的只是「**按 SN 搜**」(搜索框整个撤了)。 */
+
 .history-table .sn-cell {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12px; max-width: 22ch;
@@ -929,6 +1054,10 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .status-pill.skipped { background: #eceff1; color: #607d8b; }
 .status-pill.pending { background: #f5f5f5; color: #888; }
 .status-pill.running { background: #e3f2fd; color: #1976d2; }
+/* ⚠️ 同上(2026-11-16): partial / stopped 的药丸原来没有样式 ⇒ 渲染成
+   **没有底色的裸文字**, 在一排彩色药丸里看着像「没样式」。 */
+.status-pill.partial { background: #fff3e0; color: #ef6c00; }
+.status-pill.stopped { background: #eceff1; color: #607d8b; }
 
 /* 日志区: 吃掉面板里剩下的高度(原来靠 margin-top:auto 顶到底, 现在改成
    flex: 1 —— 有了 flex 之后 auto 边距就没意义了, 留着反而会抢空间)。 */
@@ -982,6 +1111,8 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .summary-emoji.failed { color: #c62828; }
 .summary-emoji.skipped { color: #607d8b; }
 .summary-emoji.stopped { color: #ef6c00; }
+/* partial = 有未测项 —— 跟 stopped 一样用橙色(警告), 不用绿色 */
+.summary-emoji.partial { color: #ef6c00; }
 .summary-emoji.error { color: #c62828; }
 .summary-title {
     font-size: 24px;
@@ -996,6 +1127,9 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
     font-weight: 500;
 }
 .summary-status.passed { background: #e8f5e9; color: #2e7d32; }
+/* ⚠️ partial = 「有未测项」(2026-11-13)—— **不用绿色**: 绿色是「全过」的颜色,
+   工人扫一眼就当成了「全测过了」⇒ 用橙色(警告色), 别用绿。 */
+.summary-status.partial { background: #fff3e0; color: #ef6c00; }
 .summary-status.failed { background: #ffebee; color: #c62828; }
 /* skipped = 一项都没实际执行(全被跳过)。灰色, 不是红色 ——
    红色会被当成「设备不合格」, 而这其实是「没测」, 性质完全不同。 */
@@ -1110,13 +1244,16 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
     min-width: 30px;
 }
 
+/* ⚠️ 2026-11-13: 按钮排从**最后**搬到了结论区(SN 那行)正下方 ——
+ * 原来它在测试项列表下面, 一轮十几项就把它顶到屏幕外 ⇒ 工人不知道下面还有按钮。
+ * 搬家后上面紧挨着 .summary-header(它自己有 border-bottom) ⇒ 这里**不再画线**,
+ * 否则一条 24px 宽的空档里上下两道横线, 看着像两块。 */
 .summary-actions {
     display: flex;
     gap: 12px;
     justify-content: center;
     flex-wrap: wrap;
-    padding-top: 16px;
-    border-top: 1px solid #eef0f4;
+    padding: 4px 0 20px 0;
     align-items: center;
 }
 /* 「打开 PDF 报告」是个 <a>, 要跟旁边真按钮看起来一模一样 ——
@@ -1293,6 +1430,29 @@ a.btn-secondary {
 }
 .report-inline-note .report-note { display: block; margin-top: 4px; opacity: .85; }
 
+/* 「没能开始测试」的提示条 —— 放在配置页「开始测试」按钮**下面**。
+   ⚠️ **不用红条**(2026-11-16): 开跑失败(比如后端正在收尾)跟「设备不合格」
+   没关系 ⇒ 红色会被工人读成「板子有问题」。用橙条, 跟导出失败那条一个路数。
+   ⚠️ 以前这里是 `alert('启动失败: ...')` —— 原生弹窗会打断人, 连点两次
+   就叠两个框 ⇒ 工人不知道自己刚才那下点没点着。 */
+.start-error {
+    margin-top: 12px; padding: 10px 14px; border-radius: 6px;
+    background: #fff8e1; border: 1px solid #ef6c00; color: #e65100;
+    font-size: 13px; line-height: 1.7; text-align: left;
+}
+.start-error .start-error-note {
+    display: block; margin-top: 4px; opacity: .85;
+}
+
+/* ⚠️ 2026-11-16 (E3): 向导页「停止」/「下一项」的失败提示。
+ * 橙底不用红底 —— 红底在产线上是「设备不合格」的颜色(§8.2 的规矩),
+ * 而这里是「这个操作没送出去」(服务在重启/网络断了), 板子没事。 */
+.wizard-action-error {
+    margin-top: 8px; padding: 6px 12px; border-radius: 6px;
+    background: #fff8e1; border: 1px solid #ef6c00; color: #e65100;
+    font-size: 13px; line-height: 1.6; text-align: left;
+}
+
 /* §8.2.3 「报告已存到 U 盘」的提示 —— 不用橙条(那是「出问题了」的颜色)。
    存成了是好事, 用蓝底; 没存成也只是「没插盘」, 不该看着像出了故障。 */
 .usb-report-note {
@@ -1303,4 +1463,251 @@ a.btn-secondary {
 }
 .usb-report-note.usb-report-note-missing {
     background: #f5f5f5; border-color: #9e9e9e; color: #424242;
+}
+
+/* ============== §8.2.6 上传报告到服务器(工人手动触发) ============== */
+/* ⚠️ **一律中性灰蓝** —— 上传是**工具自己的事**(网不通、服务器在忙),
+   **不是板子的锅** ⇒ 绝不许用橙底/红底(产线上那两种 = 「有项没测成」/
+   「设备不合格」)⇒ 工人会以为这一轮出事了。
+   「还没传上去」也一样是中性色 —— 它只是「还没传上去」。 */
+.upload-note {
+    margin-top: 10px; padding: 8px 14px; border-radius: 6px;
+    background: #eceff1; border: 1px solid #90a4ae; color: #37474f;
+    font-size: 13px; line-height: 1.7; text-align: left;
+    word-break: break-word;
+}
+/* 历史页那一行的小状态牌 —— 也是中性色, 不抢「未通过」那两种颜色的戏。 */
+.upload-state {
+    margin-left: 6px; padding: 2px 8px; border-radius: 4px;
+    background: #eceff1; border: 1px solid #90a4ae; color: #455a64;
+    font-size: 12px; white-space: nowrap;
+}
+/* §8.2.6 / D17: 「未测几项」—— **中性灰蓝**, 跟上面那个小状态牌同一套色。
+   ⚠️ **不许红底/橙底** —— 那两种在产线上 = 「设备不合格」/「有项没测成」,
+   挂在这儿会把「这一项没测成」说成「这台板子有问题」(坑 16)。 */
+.not-tested-note {
+    margin-left: 10px; color: #455a64; font-size: 13px; white-space: nowrap;
+}
+.not-tested-cell {
+    color: #455a64; font-size: 13px; white-space: nowrap;
+}
+
+/* ============== 删除本机上的应用 (只有 deb 版有) ============== */
+/* ⚠️ 这一块的样式**刻意跟 .wizard-alert 那一套区分开** —— 它不是
+   「出事了」的告警, 是「用完了, 收工」的常规操作 ⇒ 用**安静的边框**,
+   不闪、不橙底红字; 真的红色只留给那个「删除」按钮本身。 */
+.cleanup-panel {
+    margin-top: 20px;
+    padding: 18px 20px;
+    border: 1px solid #e0e0e0;
+    border-radius: 8px;
+    background: #fafafa;
+}
+.cleanup-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+.cleanup-head h3 {
+    margin: 0;
+    font-size: 15px;
+    color: #333;
+}
+.cleanup-tag {
+    font-size: 11px;
+    color: #607d8b;
+    background: #eceff1;
+    border-radius: 10px;
+    padding: 2px 10px;
+}
+.cleanup-cols {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+.cleanup-col {
+    flex: 1 1 260px;
+    min-width: 240px;
+    font-size: 13px;
+    line-height: 1.7;
+    color: #555;
+}
+.cleanup-col-title { font-weight: 600; margin-bottom: 4px; }
+.cleanup-keep .cleanup-col-title { color: #2e7d32; }
+.cleanup-remove .cleanup-col-title { color: #b71c1c; }
+.cleanup-col ul { margin: 0; padding-left: 18px; }
+.cleanup-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid #ececec;
+}
+.cleanup-actions .btn-danger { padding: 8px 16px; font-size: 13px; }
+.cleanup-hint { font-size: 12px; color: #888; }
+
+/* ⚠️ 原来这里有一条 .cleanup-confirm-input(确认弹窗里的输入框)——
+   2026-11-13 用户说「不用额外输入文字, 太费时间了」⇒ 输入框整套撤了,
+   弹窗上只剩「确认删除」/「取消」两个按钮。 */
+.cleanup-error {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.7;
+    color: #c62828;
+    background: #fff3f3;
+    border-left: 3px solid #d32f2f;
+    padding: 8px 10px;
+    border-radius: 4px;
+}
+
+/* 删除进行中 / 已完成 —— 全屏盖住一切(跟 .shutdown-screen 一个路数) */
+.cleanup-screen {
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 2100;      /* 比 .shutdown-screen 高 —— 那个「服务已关闭」不许盖住它 */
+}
+.cleanup-card { text-align: center; max-width: 560px; padding: 0 24px; }
+.cleanup-emoji { font-size: 64px; line-height: 1; }
+.cleanup-card h1 { font-size: 24px; color: #333; margin: 18px 0 12px; }
+.cleanup-msg { font-size: 15px; color: #555; margin: 0 0 18px; line-height: 1.8; }
+.cleanup-msg code, .cleanup-hint code {
+    background: #f5f5f5;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 13px;
+}
+.cleanup-hint {
+    margin: 0;
+    padding-top: 14px;
+    border-top: 1px solid #f0f0f0;
+    font-size: 12px;
+    line-height: 1.8;
+    color: #888;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 2026-11-17 前端优化 (全局提示条 / 项状态带 / 历史筛选 / 键盘可达)
+ * ══════════════════════════════════════════════════════════════════ */
+
+/* ── 全局提示条 ──
+ * ⚠️ **橙底, 不是红底** —— 红底在这个项目里是「设备不合格」的颜色
+ *   (见 .failed-banner / .row-tag-failed), 而这一条全是**工具自己**的问题
+ *   (服务没连上 / 请求没送到 / 重测没启动) ⇒ 挂红色会被工人读成板子坏了
+ *   ⇒ 白送一台好板子去返修(项目规矩: 误杀好板 > 漏判边缘板)。
+ *   跟 .env-banner.warn 同一套颜色口径。 */
+.global-error {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 16px;
+    padding: 10px 14px;
+    border-left: 4px solid #f9a825;
+    border-radius: 4px;
+    background: #fff8e1;
+    color: #7a5800;
+    font-size: 13px;
+    line-height: 1.6;
+}
+.global-error-icon { flex-shrink: 0; }
+.global-error-text { flex: 1; min-width: 0; }
+.global-error-close { flex-shrink: 0; color: #7a5800; }
+
+/* ── 弹窗里那一行错误(答复没送到时) ──
+ * 跟全局提示条同色(还是「工具自己的问题」, 不是板子不合格)。 */
+.modal-error {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-left: 3px solid #f9a825;
+    border-radius: 3px;
+    background: #fff8e1;
+    color: #7a5800;
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+/* ── 向导页的「整轮项状态带」 ──
+ * 一轮十几分钟, 这一屏原来只有「当前项」+「上一项」+ 一根总进度条 ⇒
+ * 哪几项已经测完、结果是什么, 全要等跑完看总结页。
+ * ⇒ 一行一个药丸, 当前项高亮。**只是显示, 不做成能点的**。 */
+.wizard-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+.wizard-strip-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border: 1px solid #e1e4e8;
+    border-radius: 12px;
+    background: #fff;
+    font-size: 12px;
+    color: #55606b;
+    white-space: nowrap;
+}
+/* 状态色跟总结页那一套一致: 绿=过 红=没过 橙=没测成 灰=跳过/停止 */
+.wizard-strip-item.passed { border-color: #c5e1a5; background: #f1f8e9; color: #33691e; }
+.wizard-strip-item.failed { border-color: #ef9a9a; background: #ffebee; color: #c62828; }
+.wizard-strip-item.error  { border-color: #ffcc80; background: #fff3e0; color: #ef6c00; }
+.wizard-strip-item.skipped,
+.wizard-strip-item.stopped { border-color: #cfd8dc; background: #eceff1; color: #546e7a; }
+.wizard-strip-item.running { border-color: #90caf9; background: #f0f7ff; color: #1565c0; }
+.wizard-strip-item.pending { color: #90a4ae; }
+/* 当前项: 加粗 + 一圈描边(颜色仍按状态走, 不改成别的色) */
+.wizard-strip-item.is-current {
+    border-width: 2px;
+    font-weight: 600;
+    box-shadow: 0 0 0 2px rgba(21, 101, 192, .12);
+}
+.wizard-strip-item .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
+/* ⚠️ 2026-11-17: 原来这里有一组 `.history-search` 规则(历史页那个筛选框)
+   —— **筛选框撤了**(一台设备不会测很多次 ⇒ 历史表本来就不长, 扫一眼就行;
+   详见 static/index.html 那段注释)⇒ 样式跟着撤, 免得留一堆没人用的死规则。 */
+
+/* ── 键盘可达性 (2026-11-17) ──
+ * 病根: 全站几乎没有 :focus-visible ⇒ 键盘操作的人看不出焦点在哪。
+ * ⇒ 全局补一条看得见的焦点圈(鼠标点击不算, 免得多一圈花边)。 */
+:focus-visible {
+    outline: 2px solid #1976d2;
+    outline-offset: 2px;
+}
+
+/* ── 2026-11-17: 「这一轮大概要跑多久」 ──
+ * 放在配置页顶上, 跟标题/按钮同一带, **不抢「开始测试」的注意力** ——
+ * 它是给工人排时间看的, 不是警告 ⇒ 蓝灰, 不橙不红。 */
+.eta-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 10px 0 4px;
+    padding: 7px 12px;
+    background: #f5f7fa;
+    border: 1px solid #e3e8ef;
+    border-radius: 4px;
+    color: #55606e;
+    font-size: 13px;
+}
+.eta-icon {
+    font-size: 14px;
+}
+
+/* ── 2026-11-17: 历史表「人员」列 ──
+ * 归档的人第一眼想看的是「谁测的」⇒ 单独一列, 不藏在展开详情里。 */
+.operator-cell {
+    color: #55606e;
+    white-space: nowrap;
 }

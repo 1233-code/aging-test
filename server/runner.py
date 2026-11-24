@@ -17,6 +17,7 @@ from .config import Config
 from . import identity, report
 from . import clock
 from . import usb_export
+from . import retest_gate
 from .item_marker import ItemMarker
 
 
@@ -116,6 +117,9 @@ class TestRunner:
     def __init__(self):
         self.run_id: Optional[int] = None
         self.cancelled = False
+        # ⚠️ 2026-11-20: **这一轮的 summary** —— 快照要带着它(界面那句
+        #   「这一轮未测了 N 项」靠它算)。开跑前是 None。
+        self.summary = None
         # 「下一项」(2026-10-29): 工人要求**跳过当前这一项**、直接进下一项。
         #
         # 与 `self.cancelled` 分开: cancelled = **整轮**中止(「停止」键),
@@ -175,6 +179,13 @@ class TestRunner:
         # failed(被测设备不合格), 而不是 `stopped`(放行坏板子)。
         self._marker: Optional[ItemMarker] = None
 
+        # ⚠️ **本轮的时间线**(2026-11-18 新增) —— 墙钟中途被 NTP 拨一下,
+        #   记录的时间就乱了(工人 2026-11-18 反馈)。⇒ 轮内的轮次/逐项
+        #   时间戳**一律走这条线**(起跑锚点 + 单调钟增量)⇒ 墙钟怎么跳
+        #   都不影响; 跳了**只记一笔**, 不平移(不平移 = 悄悄改数据)。
+        #   没有它(还没开跑)时退回 `clock.now()`。
+        self._timeline: Optional[clock.Timeline] = None
+
         # Mini-run 模式
         self.mode: str = "full"               # 'full' | 'mini'
         self.parent_run_id: Optional[int] = None  # mini-run 模式下指向父 run id
@@ -190,6 +201,15 @@ class TestRunner:
         # 本轮 config 快照 / 系统级错误 —— 报告的配置快照段和「系统级错误」块要用
         self.run_config: Optional[dict] = None
         self.run_error: Optional[str] = None
+        # ⚠️ **结果没写进历史库的项**(2026-11-16 复查) ——
+        # 写库失败时, 这一轮的**结论仍然成立**(报告是按内存里的结果渲染的,
+        # 纸面上是齐的), 但**历史页里会缺这一行** ⇒ 工人回头查历史时只看到
+        # 「跑完了」却看不到那一项的明细, 会以为工具把结果弄丢了。
+        # ⇒ 记下来、报出去(界面横幅 + 报告里的一块 + summary 里留痕),
+        #   **但绝不许改这一轮的判定**(误杀好板 > 漏判边缘板)。
+        self._db_write_failures: List[dict] = []
+        # WS 事件被丢掉的条数(队列满)。只用来记日志 + 让现场可查。
+        self._dropped_events: int = 0
         # §7.6 本轮的测试队列 (执行顺序, 含**还没跑到**的那些)。
         #
         # 为什么光有 results 不够: results 只装**已经跑出结果**的项。页面刷新
@@ -207,6 +227,53 @@ class TestRunner:
         if q in self.subscribers:
             self.subscribers.remove(q)
 
+    def _now(self) -> float:
+        """**本轮语境下的「现在」** —— 轮次/逐项的时间戳都走这里。
+
+        开跑之后走「轮内时间线」(起跑锚点 + 单调钟增量)⇒ **系统时钟
+        中途被 NTP 拨一下, 轮内的时间戳不受影响**(2026-11-18 工人反馈
+        「测试中途同步时间, 记录的时间就乱了」)。没开跑就退回 `clock.now()`。
+        """
+        if self._timeline is not None:
+            return self._timeline.at()
+        return clock.now()
+
+    def _check_clock(self) -> Optional[dict]:
+        """核一次系统时钟有没有跳 —— **记一笔, 不平移**。
+
+        跳了就在日志里说一句(中性话, 不吓人), 并把这一笔收进本轮的
+        summary ⇒ 报告上能看见「这一轮中途时钟被校正过」。
+        """
+        if self._timeline is None:
+            return None
+        rec = self._timeline.check()
+        if rec:
+            print(f"[runner] {self._timeline.summary()}", flush=True)
+        return rec
+
+    async def _clock_preflight(self) -> None:
+        """开跑前做一次「时钟体检 + 校正」—— **失败不许影响开跑**。
+
+        有网 ⇒ 把权威时间(NTP)认下来(时钟模块进入 `synced` 模式)⇒
+        轮内时间线不看系统时钟 ⇒ **中途再被校时也不影响记录**;
+        没网 ⇒ 问不到就问不到, 照常跑(轮内一致性由时间线兜底)。
+
+        ⚠️ 这件事**绝不许**把开跑搞挂 —— 产线十有八九没外网, 那时它
+        只是「没校成」而已。
+        """
+        try:
+            res = await clock.preflight()
+        except Exception:
+            traceback.print_exc()
+            return
+        try:
+            note = (res or {}).get("note") or ""
+            if not note:
+                return
+            print(f"[runner] 时钟体检: {note}", flush=True)
+        except Exception:
+            pass
+
     async def _broadcast(self, event: dict):
         # ⚠️ **每条事件都带上后端自己的「现在」** (2026-11-06 实测):
         #     前端的顶栏读秒要跟报告里的「总耗时」对得上, 就必须用**后端的
@@ -217,12 +284,83 @@ class TestRunner:
         #     又会跳成「2 个多小时」(实测)。
         #     ⇒ 后端把 `server_now` 一起发下去, 前端拿它当基准、用**浏览器的
         #     单调钟**往前推 ⇒ 不受系统时钟跳变影响。
-        event.setdefault("server_now", clock.now())
+        event.setdefault("server_now", self._now())
         for q in self.subscribers:
             try:
                 q.put_nowait(event)
             except asyncio.QueueFull:
-                pass
+                # ⚠️ **不许静默丢**(2026-11-16 复查) —— 队列满 = 那个页面
+                # 读得太慢(网络卡 / 页面挂着不动 / 工人开着好几个标签页)。
+                # 以前这里是 `pass` ⇒ 事件**凭空消失**, 界面停在旧状态上,
+                # 而日志里**一个字都没有** ⇒ 事后没人查得出「那条事件到底
+                # 发出去没有」。
+                # ⇒ ① 记一笔(丢了哪条事件、累计丢了几条);
+                #   ② **把堆积的旧事件换成一条「重新对表」** ——
+                #      快照里带着**每一项的结论**(见 snapshot())⇒ 前端补一次
+                #      就能追上; 丢的只是中间的日志行。
+                #      ⚠️ 换掉而不是丢掉: 丢掉的话界面永远停在旧状态,
+                #      而「界面停在旧状态」= 工人看着**过期**的结论做决定。
+                self._dropped_events += 1
+                dropped = self._resync_queue(q)
+                print(f"[runner] ⚠ WS 队列满(订阅者 {len(self.subscribers)} 个)—— "
+                      f"丢掉一条事件 {event.get('type')!r}, 清掉积压 {dropped} 条, "
+                      f"改发「重新对表」; 累计丢 {self._dropped_events} 条",
+                      flush=True)
+
+    def _resync_queue(self, q: asyncio.Queue) -> int:
+        """队列满了 ⇒ 清掉积压的旧事件, 换一条「重新对表」。
+
+        返回清掉了几条。
+
+        为什么换而不是丢: 快照(`snapshot()`)里带着**每一项的结论**、
+        当前项、轮次号 ⇒ 前端拿到就能把界面**一次补齐**; 而积压里的
+        那些中间事件(逐项日志、进度)补齐之后也不影响判定。
+        ⇒ 丢掉的只是日志行, 不是结论。
+        """
+        dropped = 0
+        while True:
+            try:
+                q.get_nowait()
+                dropped += 1
+            except asyncio.QueueEmpty:
+                break
+        try:
+            q.put_nowait({"type": "resync", "snapshot": self.snapshot(),
+                          "server_now": self._now()})
+        except asyncio.QueueFull:      # pragma: no cover —— 刚清空过, 不会满
+            pass
+        return dropped
+
+    async def _note_db_write_failure(self, name: str, exc: Exception,
+                                     where: str = "本轮"):
+        """记一笔「这一项的结果没写进历史库」, 并报出去。
+
+        ⚠️ **只报不改判**(2026-11-16 复查): 写库失败**不是**板子的毛病 ——
+        这一项的结论本身照样成立(报告是按内存里的结果渲染的, 纸面上是齐的),
+        只是**历史页里会缺这一行**。⇒ 报出去让人知道, 但**绝不许**把整轮
+        判成不合格(误杀好板 > 漏判边缘板)。
+
+        三个去处:
+          ① WS 事件 `db_write_failed` ⇒ 界面上挂一条横幅(工人当场看得见);
+          ② 日志行 ⇒ 事后查得到;
+          ③ `self._db_write_failures` ⇒ 收尾时进 summary(存进库)、
+             报告里印一块 ⇒ **历史页重开、手动重导报告**时也还看得见。
+        """
+        reason = repr(exc)
+        self._db_write_failures.append(
+            {"name": name, "where": where, "reason": reason})
+        print(f"[runner] ⚠ 结果写库失败 ({where}, {name}): {reason}", flush=True)
+        await self._broadcast({
+            "type": "log",
+            "name": name,
+            "line": f"⚠ 结果写库失败 ({where}) (该项不会出现在历史里): {reason}",
+        })
+        await self._broadcast({
+            "type": "db_write_failed",
+            "name": name,
+            "where": where,
+            "reason": reason,
+        })
 
     def snapshot(self) -> dict:
         w = self._operator_wait
@@ -232,7 +370,7 @@ class TestRunner:
             #     前端是从快照恢复计时的。没有它, 刷新一下读秒就又退回用
             #     浏览器自己的系统时钟算 ⇒ 板子的时钟歪着时照样是 00:00:00
             #     或「2 个多小时」(跟 `_broadcast` 里那条同一个道理)。
-            "server_now": clock.now(),
+            "server_now": self._now(),
             "status": self.status,
             "current_test": self.current_test,
             # §7.5: 让刷新/重连后的页面把「本项计时」接上。不带这两个值的话,
@@ -269,6 +407,12 @@ class TestRunner:
                     "timeout_sec": w["timeout_sec"],
                 } if w else None
             ),
+            # ⚠️ 2026-11-20: **快照带上这一轮的 summary** —— 界面那句
+            #   「这一轮未测了 N 项」(D17)是拿它算的 ⇒ 不带的话,
+            #   工人**一按 F5 / 一重连**, 那句话就消失 ⇒ 而 D16 恰恰是
+            #   要操作者「看着未测了几项」再决定传哪一份 ⇒ 刷新一下把
+            #   这个提示弄丢了, 正是它要防的事。
+            "summary": self.summary,
             "results": {
                 name: {
                     "status": r.status,
@@ -315,7 +459,14 @@ class TestRunner:
         self._logs = {}          # 新的一轮, 日志留档从头开始
         self._log_truncated = {}
         self.current_test = None
-        self.started_at = clock.now()
+        # ⚠️ **开跑前先做一次「时钟体检 + 校正」**(2026-11-18)——
+        #   有网 ⇒ 把权威时间(NTP)认下来 ⇒ 轮内时间线从此不看系统时钟;
+        #   没网 ⇒ 照常跑(轮内一致性由时间线兜底)⇒ **体检失败不许影响开跑**。
+        await self._clock_preflight()
+        # ⚠️ **本轮的时间线**(起跑锚点 + 单调钟增量)⇒ 墙钟中途被 NTP
+        #   拨一下, 轮内的时间戳/总耗时**不受影响**(2026-11-18 工人反馈)。
+        self._timeline = clock.Timeline()
+        self.started_at = self._now()
         self.finished_at = 0
         self.status = "running"
         self.mode = "full"
@@ -332,9 +483,21 @@ class TestRunner:
         _rep = config.get("report") or {}
         self.operator = _rep.get("operator") or _report_cfg().get("operator") or None
         self.batch = _rep.get("batch") or _report_cfg().get("batch") or None
+        # ⚠️ §7.7「断电维修 ⇒ 必须全测」: 把这一轮的**开机 ID** 记进这一轮
+        #   的 config ⇒ 以后比一下「这一轮的开机 ID」跟「现在的开机 ID」,
+        #   就知道板子在这一轮之后有没有重启过 ⇒ 补测失败项还是必须全测。
+        #   (开机 ID 跟墙钟无关 —— 这台板子的时钟会倒退几十天, 比时间戳不可靠。)
+        config = dict(config)
+        config[retest_gate.BOOT_ID_KEY] = retest_gate.current_boot_id()
         self.run_config = config
         self.run_error = None
         self.pdf_path = None
+        # ⚠️ 2026-11-20: **这一轮的 summary 留在内存里** —— 页面刷新/重连
+        #   之后, 界面那句「这一轮未测了 N 项」(D17)是从它算的 ⇒
+        #   快照里不带 summary ⇒ **工人一按 F5, 那句话就没了**
+        #   (而 D16 恰恰是要操作者「看着未测几项决定传哪一份」)⇒
+        #   刷新一下就把这个提示弄丢了 ⇒ 快照必须带上它。
+        self.summary = None
         # §7.6 队列**在开跑前**就定下来 —— 页面刷新/重连时靠它知道这一轮
         # 一共要跑几项、什么顺序(§7.6「运行态必须能靠快照恢复」)。
         self.test_queue = [
@@ -343,7 +506,28 @@ class TestRunner:
         ]
 
         # 创建 DB 记录
-        self.run_id = await Database.create_run(config, self._run_meta())
+        # ⚠️ **建库失败不许把 runner 卡在 running**(2026-11-16 复查):
+        #   上面已经把 `self.status` 置成 "running" 了 ⇒ 这里一抛异常, 状态
+        #   就**永远**停在 running ⇒ 之后每次开跑都被闸门挡住, 返回
+        #   「已有测试在运行」⇒ **必须重启服务才能恢复** —— 工人看到的只是
+        #   「点了没反应」, 日志上也没有一句能指路的。
+        #   ⇒ 失败 ⇒ 状态复位成 error + 把真实原因原样报出去。
+        #   (产线上真会发生: history.db 损坏 / 盘写满 / 盘被拔了一下。)
+        try:
+            self.run_id = await Database.create_run(config, self._run_meta())
+        except Exception as e:
+            traceback.print_exc()
+            self.status = "error"
+            self.run_id = None
+            self.finished_at = self._now()
+            self.run_error = (
+                f"开跑失败: 历史库写不进去(库损坏 / 盘满 / 盘被拔了) —— {e!r}"
+            )
+            raise RuntimeError(
+                "开跑失败 —— 历史库写不进去(库损坏 / 盘满 / 盘被拔了)。"
+                f"这一轮**没有开始**, 板子没有受压。技术原因: {e!r}。"
+                "请检查 U 盘和数据目录后重试。"
+            ) from e
         # §9.3.4: 时钟是推算值时, 留一份**按轮**的旁挂文件 —— 报告据此打横幅。
         # (时钟正常时这里什么都不写。)
         clock.write_run_skew(self.run_id)
@@ -416,6 +600,94 @@ class TestRunner:
             parent = up_parent
             root_id = up
 
+        # ⚠️ §7.7「断电维修 ⇒ 必须全测」(2026-11-23 用户定的)——
+        #   **补测只跑失败项 + 没测到的项** ⇒ 原来「过了」的那几项**不会再跑**。
+        #   而板子一旦**断电 / 被拆开修过**, 之前那几项「过了」的结论
+        #   **已经不能代表现在这台板子**(环境变了)⇒ 只补测失败项, 最后那份
+        #   报告会写成「全部通过」⇒ **把一块状态未知的板子当成合格的**。
+        #   ⇒ 板子重启过(开机 ID 变了)⇒ 这一轮作废 ⇒ **必须全测**。
+        #   (判据见 `server/retest_gate.py`; 界面那一半在 static/index.html。)
+        # ⚠️ **闸门自己抛异常 ⇒ 说人话, 不抛 500**(2026-11-24 复核, 第七轮):
+        #   原来这行**没有** try/except ⇒ 闸门一出错就变成 HTTP 500 ⇒
+        #   前端只看得见「启动失败 (HTTP 500)」⇒ 工人**完全不知道**是闸门
+        #   判的 ⇒ 服务日志里也没有指向闸门的线索。
+        #   ⇒ 接住它 ⇒ 变成一次正常的「不能只补测几项」(fail-closed:
+        #   判不出来时**不许**去动那一轮的结论)。
+        try:
+            gate = retest_gate.evaluate(parent)
+        except Exception as e:
+            print(f"[runner] ⚠ 补测闸门判不了 ({e!r}) —— "
+                  f"这一轮不能只补几项, 请重跑整轮(全测)", flush=True)
+            return {
+                "ok": False,
+                "error": ("现在判断不了这一轮能不能只补测几项 —— "
+                          "请重跑整轮(全测)"),
+                "reason_code": "gate_error",
+                "need_full_test": True,
+            }
+        if not gate.get("allowed"):
+            return {
+                "ok": False,
+                "error": gate.get("reason") or "这一轮现在不能只补测几项",
+                "reason_code": gate.get("reason_code") or "",
+                # ⚠️ **这个标志前端要用**: 它决定「总结页那个重测按钮」是
+                #   藏起来, 还是摆一句「请重跑整轮」。
+                "need_full_test": True,
+            }
+
+        # ⚠️ §7.7「补测只对**当轮**开放」(2026-11-23 用户定的:「现在我想把
+        #   历史记录里面的重测去掉」)—— 界面那个入口撤了, **后端也不许对
+        #   更早的轮次开补测**: 补测**只跑失败项 + 没测到的项** ⇒ 拿旧轮次里
+        #   「过了」的那几项去凑「全部通过」⇒ 那一轮的结论根本不是现在这台
+        #   板子现在的状态。
+        #
+        # ⚠️ **2026-11-24 复核(第七轮)**: 「判不出来」(历史库读不出来)
+        #   现在**也拦** ⇒ 返回的是**结构化结果**, 码跟「不是当轮」**分开**
+        #   ⇒ 现场能分清是「你点的是更早的一轮」还是「压根没查成」。
+        cur_gate = await retest_gate.is_current_round(root_id, db_cls=Database)
+        if not cur_gate.get("allowed"):
+            return {
+                "ok": False,
+                "error": cur_gate.get("reason")
+                         or retest_gate.REASON_NOT_CURRENT_RUN_TEXT,
+                "reason_code": cur_gate.get("reason_code")
+                               or retest_gate.REASON_NOT_CURRENT_RUN,
+                "need_full_test": True,
+            }
+
+        # ⚠️ §7.7「重测只测试失败项和未测项目」(2026-11-23 用户原话)——
+        #   **后端也要自己核一遍**, 不能只靠前端挑。
+        #   前端那份 `retestableItemNames` 只是**方便工人**, 拿 curl 直接 POST
+        #   一个 `passed` 的项名就能绕过去 ⇒ 那一项会被重跑一遍, 而且会把
+        #   父轮的 summary / results 改掉(往这一轮里塞一条**来路不明**的结论)。
+        #   ⇒ 判据跟前端**同一份口径**(`server/retest_gate.py`)。
+        #
+        #   父轮里:
+        #     · failed / error / skipped / stopped ⇒ 没测成 ⇒ **可以**补测;
+        #     · passed ⇒ 过了 ⇒ **不许**补测(白跑, 而且浪费产线时间);
+        #     · 压根没有结果行、但在父轮的计划里 ⇒ 压根没测到 ⇒ **可以**补测;
+        #     · 既没有结果行、也不在父轮的计划里 ⇒ 别的轮次的项 ⇒ **不许**补测。
+        #     (⚠️ **2026-11-24 复核**: 原来这里写的是「父轮压根没有这一项 ⇒
+        #      不许补测」, 跟 `retest_gate.parent_retestable_names()` 的**实现**
+        #      对不上(实现是「有结果行且状态是没测成的 ⇒ 可以补测」)⇒ 已按
+        #      实现改过来; 实现是对的 —— 那一项确实跑过、确实有结论。)
+        retestable = retest_gate.parent_retestable_names(parent)
+        # 注册表里已经没有的项(后来被删掉的测试项)同样不许补测。
+        runnable = [n for n in valid_names if n in retestable]
+        not_retestable = [n for n in valid_names if n not in retestable]
+        if not runnable:
+            return {
+                "ok": False,
+                "error": (
+                    "这一轮没有可以补测的项 —— 只能补测「没测成」的项"
+                    "(失败 / 出错 / 跳过 / 没跑到)。"
+                    "要继续测, 请重跑整轮(全测)"
+                ),
+                "reason_code": "nothing_retestable",
+                "not_retestable": not_retestable,
+                "need_full_test": True,
+            }
+
         parent_config = parent.get("config") or {}
         parent_tests = parent_config.get("tests", {})
 
@@ -429,7 +701,7 @@ class TestRunner:
         # 「⏳ 等待」。**静默地什么都不做比报错糟糕得多** —— 工人以为在重测,
         # 其实机器上什么都没发生。
         retest_tests_config = {}
-        for n in valid_names:
+        for n in runnable:
             pc = parent_tests.get(n)
             if not isinstance(pc, dict):
                 pc = {}
@@ -447,7 +719,10 @@ class TestRunner:
             traceback.print_exc()
             self._parent_attempt = {}
         self.current_test = None
-        self.started_at = clock.now()
+        # 同主轮: 重测轮**也**走自己的时间线(墙钟中途被校时同样会乱)。
+        await self._clock_preflight()
+        self._timeline = clock.Timeline()
+        self.started_at = self._now()
         self.finished_at = 0
         self.status = "running"
         self.mode = "mini"
@@ -473,11 +748,39 @@ class TestRunner:
                          or _report_cfg().get("operator") or None)
         self.batch = (parent.get("batch")
                       or _report_cfg().get("batch") or None)
+        # 重测轮自己也是一轮 ⇒ 同样记下**它**的开机 ID(跟父轮一般同一个)。
+        # ⚠️ **闸门判的不是这一个** —— 闸门判的是**最初那一轮**(根轮)的开机 ID
+        #   (根轮才是归档对象; 合并也永远回根轮)。这一份只是**留痕**:
+        #   将来查「这一轮重测的时候板子是什么状态」用得上。
+        config[retest_gate.BOOT_ID_KEY] = retest_gate.current_boot_id()
         self.run_config = config
         self.run_error = None
         self.pdf_path = None
+        # ⚠️ 2026-11-20: **这一轮的 summary 留在内存里** —— 页面刷新/重连
+        #   之后, 界面那句「这一轮未测了 N 项」(D17)是从它算的 ⇒
+        #   快照里不带 summary ⇒ **工人一按 F5, 那句话就没了**
+        #   (而 D16 恰恰是要操作者「看着未测几项决定传哪一份」)⇒
+        #   刷新一下就把这个提示弄丢了 ⇒ 快照必须带上它。
+        self.summary = None
 
-        self.run_id = await Database.create_mini_run(root_id, config, self._run_meta())
+        # ⚠️ **建库失败不许把 runner 卡在 running**(同 `_start_body` 那条):
+        #   status 在上面已经置成 "running" ⇒ 这里一抛异常, 状态永远停在
+        #   running ⇒ 之后连「重测」都开不了, 必须重启服务。
+        try:
+            self.run_id = await Database.create_mini_run(root_id, config,
+                                                        self._run_meta())
+        except Exception as e:
+            traceback.print_exc()
+            self.status = "error"
+            self.run_id = None
+            self.finished_at = self._now()
+            self.run_error = (
+                f"重测开跑失败: 历史库写不进去(库损坏 / 盘满 / 盘被拔了) —— {e!r}"
+            )
+            raise RuntimeError(
+                "重测开跑失败 —— 历史库写不进去(库损坏 / 盘满 / 盘被拔了)。"
+                f"这一轮**没有开始**, 板子没有受压。技术原因: {e!r}。"
+            ) from e
         await self._broadcast({
             "type": "run_started",
             "run_id": self.run_id,
@@ -499,10 +802,14 @@ class TestRunner:
             "ok": True,
             "run_id": self.run_id,
             "parent_run_id": root_id,
-            "tests": valid_names,
+            "tests": runnable,
             # 注册表里已经没了的项 —— 前端要显示出来, 别让工人以为
             # 「说好的 3 项怎么只测了 2 项」。
             "dropped_tests": dropped_names,
+            # 父轮里**已经过了**的项 —— 这次**没**重测它们(用户原话: 「重测
+            # 只测试失败项和未测项目」)。前端要显示出来, 别让工人以为
+            # 「我点了 3 项怎么只测了 1 项」。
+            "not_retestable": not_retestable,
         }
 
     async def _run_all(self, config: dict):
@@ -616,7 +923,7 @@ class TestRunner:
             traceback.print_exc()
             expected_sec = None
         self._current_expected_sec = expected_sec
-        self._current_started_at = clock.now()
+        self._current_started_at = self._now()
         await self._broadcast({
             "type": "test_started",
             "name": name,
@@ -625,10 +932,27 @@ class TestRunner:
             # 显示一个编出来的秒数比不显示更糟。
             "expected_sec": expected_sec,
         })
+        # ⚠️ **这一处写不进去 ⇒ 整轮就此夭折**(2026-11-16 复查时改过一次,
+        #   又改回来了 —— 理由写在这里, 别再顺手改):
+        #   这里写的是「这一项开始跑了」的标记, 是这一轮**第一次**落库。
+        #   它写不进去 ⇒ **这一轮的结果一条都存不下来**(盘满 / 库锁 /
+        #   库损坏) ⇒ 继续跑下去 = 白烧一整轮(有的项目是 8 小时), 最后
+        #   界面上还显示「全部通过」, 而历史里**什么都没有**
+        #   ⇒ **静默的假通过** —— 这比误杀更坏(§9.3: 静默的「通过」
+        #   比明确的「失败」有害得多)。
+        #   ⇒ 所以这里**让它抛**: 整轮的兜底会把这一轮判成 `error`,
+        #     把原因「历史库写不进去」写进 `runs.error` ⇒ 界面看得见、
+        #     报告上也有(§8.2「系统级错误」那块)⇒ 工人知道这轮不算数。
+        #
+        #   ⚠️ **跟下面「结论行」的写法不一样是有意的**:
+        #     · 结论行写失败 ⇒ **只报不改判**(那一项的结论是**测出来的**
+        #       真证据, 不能因为存不进去就改; 收尾那次写 run 行还有机会);
+        #     · 这一行(开跑标记)写失败 ⇒ **整轮夭折**(整轮都存不下来,
+        #       没有任何证据可以留)。
         await Database.upsert_result(
             self.run_id, name,
             status="running",
-            started_at=clock.now()
+            started_at=self._now()
         )
         # mini-run 模式下, 父轮那一行也跟着动 —— 但**不许**把父轮原来的
         # **结论**抹成 running(§7.7「结论只能被结论替换」)。
@@ -644,15 +968,27 @@ class TestRunner:
         # 时才写 running —— 那时界面显示旧状态本来也没意义。
         parent_prev_status = None
         if write_to_parent and self.parent_run_id:
-            parent_prev_status = await Database.get_result_status(
-                self.parent_run_id, name
-            )
-            if parent_prev_status not in CONCLUSION_STATUSES:
-                await Database.upsert_result(
-                    self.parent_run_id, name,
-                    status="running",
-                    started_at=clock.now()
+            # ⚠️ 同上: 读父轮那一行也**不许**掀掉整轮 —— 读不到就当
+            #   「父轮没有结论」(None 不在 CONCLUSION_STATUSES 里 ⇒ 走
+            #   「写 running」那条路), 那一路本身也已经有 try 兜着。
+            try:
+                parent_prev_status = await Database.get_result_status(
+                    self.parent_run_id, name
                 )
+            except Exception as e:
+                traceback.print_exc()
+                await self._note_db_write_failure(name, e, "父轮(读上一轮结论)")
+                parent_prev_status = None
+            if parent_prev_status not in CONCLUSION_STATUSES:
+                try:
+                    await Database.upsert_result(
+                        self.parent_run_id, name,
+                        status="running",
+                        started_at=self._now()
+                    )
+                except Exception as e:
+                    traceback.print_exc()
+                    await self._note_db_write_failure(name, e, "父轮(开始标记)")
 
         ctx = TestContext(
             run_id=self.run_id,
@@ -746,6 +1082,10 @@ class TestRunner:
         captured = self._logs.get(name) or []
         if captured:
             result.log = "\n".join(captured)
+        # ⚠️ **核一次系统时钟有没有跳**(2026-11-18)—— 跳了**只记一笔**,
+        #   不平移时间线(不平移 = 悄悄改数据)。这一笔最后进 summary ⇒
+        #   报告上写一句中性的话, 让人知道「这一轮中途时钟被校正过」。
+        self._check_clock()
         # 截断过就在指标里留个痕 —— 报告会把这句话印在那一项的日志后面。
         # 悄悄少一段 = 报告看起来是全的, 实际不是, 那比超长糟糕得多。
         if self._log_truncated.get(name):
@@ -783,7 +1123,7 @@ class TestRunner:
 
         common_fields = {
             "status": result.status,
-            "finished_at": clock.now(),
+            "finished_at": self._now(),
             "duration_sec": result.duration_sec,
             "metrics": result.metrics,
             "log": result.log,
@@ -797,45 +1137,51 @@ class TestRunner:
         # **写库失败不许掀掉整轮** —— 结果照样广播给前端 (界面照样往下走),
         # 只是这一项没进历史。报告少一行远好过整个界面冻住: 工人看到的是
         # 「跑完了不出结果」, 什么线索都没有, 连是哪个测试出问题都无从判断。
+        #
+        # ⚠️ 2026-11-16 复查: 原来 mini 行跟父轮行在**同一个 try** 里 ⇒
+        #   mini 行写失败时, **父轮那一行压根没写** —— 父轮的结论停在首测
+        #   那一版(「failed」), 而重测其实已经过了 ⇒ 父轮永远判不合格,
+        #   **好板子被误判返修**。⇒ 两行**各自一个 try**, 谁也不牵连谁。
         try:
             await Database.upsert_result(self.run_id, name, **common_fields)
-            # mini-run 模式下就地更新 parent run 的对应行
-            if write_to_parent and self.parent_run_id:
-                # ⚠️ 父轮那一行的 **`log` 一个字都不许动** —— 它是**首测的
-                # 原始日志**, 是返修时最要看的证据(「当初为什么失败」)。
-                # 重测的日志留在**重测轮自己的行**里(上面那句 upsert_result
-                # 写的就是它), 报告要印的时候从那边读 —— 报告里也**单独一节**
-                # 印重测日志, 不去改前面的「日志附录」(§7.7)。
-                #
-                # 所以这里**不能**把 log 一起写进父轮: 写了就是覆盖, 原始
-                # 失败原因当场蒸发。父轮只更新「结论」那几个字段。
-                parent_fields = {k: v for k, v in common_fields.items()
-                                 if k != "log"}
-                # ⚠️ 而且: 重测这一轮**没测出结论**(skipped/stopped = 没测成)
-                #    或者**工具自己崩了**(error)时, **不许**拿它覆盖父轮原来
-                #    的结论 —— §7.7「结论只能被结论替换」。
-                #    父轮那一项判过 failed(卡真的挂死过), 重测时卡槽是空的
-                #    (操作员超时没接话 → 按跳过)就把 failed 洗成 skipped ⇒
-                #    父轮不再有失败项 ⇒ 整轮判 passed ⇒ **假通过**。
-                #    这种情况下父轮那一行**一个字都不改**: 状态/原因/日志/
-                #    次数全部原样留着; 「重测没测成」这件事记在**重测轮自己
-                #    那一行**里, 报告的「重测日志附录」里也印得出来。
-                if (parent_prev_status in CONCLUSION_STATUSES
-                        and result.status not in MEASURED_STATUSES):
-                    print(f"[runner] ⚠ 重测的 {name} 没测出结论({result.status}) —— "
-                          f"父轮那一项的结论({parent_prev_status})原样保留",
-                          flush=True)
-                else:
+        except Exception as e:
+            traceback.print_exc()
+            await self._note_db_write_failure(name, e, "本轮")
+
+        # mini-run 模式下就地更新 parent run 的对应行
+        if write_to_parent and self.parent_run_id:
+            # ⚠️ 父轮那一行的 **`log` 一个字都不许动** —— 它是**首测的
+            # 原始日志**, 是返修时最要看的证据(「当初为什么失败」)。
+            # 重测的日志留在**重测轮自己的行**里(上面那句 upsert_result
+            # 写的就是它), 报告要印的时候从那边读 —— 报告里也**单独一节**
+            # 印重测日志, 不去改前面的「日志附录」(§7.7)。
+            #
+            # 所以这里**不能**把 log 一起写进父轮: 写了就是覆盖, 原始
+            # 失败原因当场蒸发。父轮只更新「结论」那几个字段。
+            parent_fields = {k: v for k, v in common_fields.items()
+                             if k != "log"}
+            # ⚠️ 而且: 重测这一轮**没测出结论**(skipped/stopped = 没测成)
+            #    或者**工具自己崩了**(error)时, **不许**拿它覆盖父轮原来
+            #    的结论 —— §7.7「结论只能被结论替换」。
+            #    父轮那一项判过 failed(卡真的挂死过), 重测时卡槽是空的
+            #    (操作员超时没接话 → 按跳过)就把 failed 洗成 skipped ⇒
+            #    父轮不再有失败项 ⇒ 整轮判 passed ⇒ **假通过**。
+            #    这种情况下父轮那一行**一个字都不改**: 状态/原因/日志/
+            #    次数全部原样留着; 「重测没测成」这件事记在**重测轮自己
+            #    那一行**里, 报告的「重测日志附录」里也印得出来。
+            if (parent_prev_status in CONCLUSION_STATUSES
+                    and result.status not in MEASURED_STATUSES):
+                print(f"[runner] ⚠ 重测的 {name} 没测出结论({result.status}) —— "
+                      f"父轮那一项的结论({parent_prev_status})原样保留",
+                      flush=True)
+            else:
+                try:
                     await Database.upsert_result(
                         self.parent_run_id, name, **parent_fields
                     )
-        except Exception as e:
-            traceback.print_exc()
-            await self._broadcast({
-                "type": "log",
-                "name": name,
-                "line": f"⚠ 结果写库失败 (该项不会出现在历史里): {e!r}",
-            })
+                except Exception as e:
+                    traceback.print_exc()
+                    await self._note_db_write_failure(name, e, "父轮")
 
         await self._broadcast({
             "type": "test_finished",
@@ -951,6 +1297,38 @@ class TestRunner:
         w["event"].set()
         return {"ok": True, "decision": decision, "test": w["name"]}
 
+    def _crash_summary(self, reason: str, enabled_tests=None) -> dict:
+        """异常终止时给这一轮攒的 summary。
+
+        ⚠️ 2026-11-16: 以前这里只写 `{"reason": ...}` ⇒ 报告里
+        「已测 0 项 / 共勾选 0 项」—— 而工人明明勾了 9 项 ⇒ 纸上写着
+        「共勾选了 0 项」, 读者会以为**压根没勾** ⇒ 跟事实差得远,
+        也没法判断这一轮**测到哪儿了**。
+        ⇒ 数字按**跑到哪儿**如实写: 跑出结论的几项算已测, 勾选的几项算共勾选,
+           还没跑到的算「没跑到」。
+        """
+        executed = [r for r in self.results.values()
+                    if r.status in ("passed", "failed", "error")]
+        # 勾选数: 优先用**这一轮开跑的队列**(它就是勾选数), 没有就用
+        # 传进来的 enabled_tests ⇒ 兜底是「跑到哪儿算哪儿」。
+        planned = len(self.test_queue)
+        if not planned and enabled_tests is not None:
+            planned = len(enabled_tests)
+        if not planned:
+            planned = len(self.results)
+        return {
+            "total": len(executed),
+            "passed": sum(1 for r in executed if r.status == "passed"),
+            "failed": sum(1 for r in executed if r.status == "failed"),
+            "error": sum(1 for r in executed if r.status == "error"),
+            "skipped": sum(1 for r in self.results.values()
+                           if r.status == "skipped"),
+            "not_run": sum(1 for r in self.results.values()
+                           if r.status == "stopped"),
+            "planned": planned,
+            "reason": reason,
+        }
+
     async def _run_tests(self, enabled_tests, config: dict, write_to_parent: bool):
         """外层护栏: 保证**一定会**发出 run_finished。
 
@@ -977,19 +1355,29 @@ class TestRunner:
             traceback.print_exc()
             print(f"[runner] 测试轮次异常终止: {e!r}", flush=True)
             self.status = "error"
-            self.finished_at = clock.now()
+            self.finished_at = self._now()
             self.current_test = None
             self.run_error = repr(e)
+            # ⚠️ 2026-11-16: ① 异常原因**要落进库**(以前 finish_run 没传
+            #    error ⇒ runs.error 是 NULL ⇒ 报告里那个「系统级错误」块
+            #    永远不成立 ⇒ **纸面上看不出这一轮为什么崩**);
+            #    ② summary **要带上数字**(以前只有 {"reason": ...} ⇒ 报告写
+            #    「共勾选了 0 项」—— 工人明明勾了 9 项 ⇒ 纸上跟「压根没勾」
+            #    一模一样 ⇒ 读者没法判断这一轮测到哪儿了)。
+            summary = self._crash_summary(repr(e), enabled_tests)
+            # ⚠️ 2026-11-20: 异常收尾**也**要记住 summary —— 快照里带着它,
+            #   工人刷新页面照样看得到「这一轮测到哪儿了」(跟正常收尾一个道理)。
+            self.summary = summary
             try:
                 await Database.finish_run(
-                    self.run_id, "error", {"reason": repr(e)}
+                    self.run_id, "error", summary, error=self.run_error
                 )
             except Exception:
                 pass
             await self._broadcast({
                 "type": "run_finished",
                 "status": "error",
-                "summary": {"reason": repr(e)},
+                "summary": summary,
                 "mode": self.mode,
                 "parent_run_id": self.parent_run_id,
                 # 总结页要显示「哪台机器、什么时候、出的什么事」(§7.2/§7.6)
@@ -1011,15 +1399,22 @@ class TestRunner:
     async def _run_tests_body(self, enabled_tests, config: dict, write_to_parent: bool):
         if not enabled_tests:
             self.status = "error"
-            self.finished_at = clock.now()
+            self.finished_at = self._now()
+            self.run_error = "未选择任何测试"
+            # ⚠️ 2026-11-16: 原因**要落进库**(以前没传 error ⇒ runs.error
+            #    是 NULL ⇒ 报告上那个「系统级错误」块永远不成立);
+            #    summary 也要带数字(planned=0 ⇒ 报告写「共勾选了 0 项」
+            #    —— 这次是**真的**没勾, 数字对得上)。
+            summary = self._crash_summary(self.run_error, enabled_tests)
+            # ⚠️ 2026-11-20: 同上 —— 异常收尾也要让快照带着 summary。
+            self.summary = summary
             await Database.finish_run(
-                self.run_id, "error",
-                {"reason": "未选择任何测试"}
+                self.run_id, "error", summary, error=self.run_error
             )
             await self._broadcast({
                 "type": "run_finished",
                 "status": "error",
-                "summary": {"reason": "未选择任何测试"},
+                "summary": summary,
                 "mode": self.mode,
                 "parent_run_id": self.parent_run_id,
                 "sn": self.sn,
@@ -1119,6 +1514,11 @@ class TestRunner:
         if self.cancelled:
             await self._mark_remaining_skipped(enabled_tests)
 
+        # ⚠️ **收尾前再核一次时钟**(2026-11-18) —— 整轮跑完这一刻也可能
+        #   正好撞上一次校时 ⇒ 记下来(必须**在汇总之前**核, 否则这一笔
+        #   就进不了 summary, 报告上也就看不见了)。
+        self._check_clock()
+
         # ── 汇总 ──
         #
         # §9.2 的 total 精确口径: passed / failed / error 计入 total;
@@ -1161,6 +1561,19 @@ class TestRunner:
             # 勾选总数 —— 供界面/PDF 印「已测 M / 共勾选 K」(§9.2 行 1595)
             "planned": len(enabled_tests),
         }
+        # ⚠️ 2026-11-16: **写库失败的项**记进 summary ⇒ 存进库(summary_json)
+        #    ⇒ 历史页重开、手动重导报告时**也还看得见**这一条。
+        #    ⚠️ 这**不改判定** —— 写库失败不是板子的锅(误杀好板 > 漏判边缘板);
+        #    它只是告诉读者「历史里会缺这一行」。
+        if self._db_write_failures:
+            summary["db_write_failures"] = list(self._db_write_failures)
+        # ⚠️ **这一轮中途时钟被校正过**(2026-11-18)—— 记进 summary ⇒
+        #   存进库 ⇒ 历史页重开、手动重导报告时**也还看得见**。
+        #   ⚠️ **只记, 不改判** —— 时钟跳变不是板子的锅(误杀好板 > 漏判边缘板);
+        #   轮内的时间戳/总耗时本来就不受它影响(时间线那一层兜着)。
+        if self._timeline is not None and self._timeline.jumps:
+            summary["clock_jumps"] = list(self._timeline.jumps)
+            summary["clock_note"] = self._timeline.summary()
 
         # 状态判定要在 summary 之后 —— 「一项都没执行」这件事只有算完
         # summary 才知道(total == 0)。
@@ -1180,10 +1593,18 @@ class TestRunner:
         # 之后工人按了暂停」那一轮判的是 stopped —— 板子真不合格的结论被
         # 工具的死盖住了。
         self.status = decide_run_status(summary)
+        # ⚠️ 2026-11-20: **记住这一轮的 summary** —— 页面刷新/重连之后
+        #   界面那句「这一轮未测了 N 项」(D17)要靠它(快照里带着它)。
+        self.summary = summary
 
-        self.finished_at = clock.now()
+        self.finished_at = self._now()
         self.current_test = None
-        await Database.finish_run(self.run_id, self.status, summary)
+        # ⚠️ 2026-11-16: **把异常原因一起落库** —— 以前这里不传 error ⇒
+        #    runs.error 永远是 NULL ⇒ 报告里那个「系统级错误」块
+        #    (`{% if run.error %}`) 永远不成立 ⇒ **纸面上看不出这一轮出过事**。
+        #    正常轮次 self.run_error 是 None ⇒ 行为不变。
+        await Database.finish_run(self.run_id, self.status, summary,
+                                  error=self.run_error)
         # §9.3.4: 收尾再落一次 —— 这一轮**从头到尾**用的都是推算值。
         clock.write_run_skew(self.run_id)
 
@@ -1271,8 +1692,8 @@ class TestRunner:
                 await Database.upsert_result(
                     self.run_id, name,
                     status="skipped",
-                    started_at=clock.now(),
-                    finished_at=clock.now(),
+                    started_at=self._now(),
+                    finished_at=self._now(),
                     duration_sec=0.0,
                     metrics={"skipped_reason": "aborted_by_user"},
                     log="",
@@ -1392,6 +1813,15 @@ class TestRunner:
             # 被重测的那几项, 留着它的话, 之后任何一次按当前状态导报告都会
             # 只印得出那几项的参数。
             self.run_config = parent_run.get("config") or self.run_config
+            # ⚠️ **summary 也要切到父轮**(2026-11-20 复查)—— 上面把
+            #   `results` / `test_queue` 全切成了**父轮**的, 而 `summary`
+            #   还留着**重测轮自己**的(只测了那两项)⇒ 快照里「逐项结果」
+            #   是父轮的 5 项、「summary」却是重测轮的 2 项 ⇒ 界面那句
+            #   「这一轮未测了 N 项」算出来是 **0**, 而正确答案是父轮里
+            #   真正没测成的项数 ⇒ **同一个页面上两处数字自相矛盾**,
+            #   而操作者正是靠这个数字决定传哪一份(D16/D17)。
+            #   ⇒ 合并完就把 summary 换成合并后的那份。
+            self.summary = summary
             # 父轮那一列「系统级错误」在这一轮合并完就**过期**了 ——
             # 最常见的来源是收尾逻辑写的「服务重启, 这一轮中途夭折(没跑完)」。
             # 合并之后这一轮的结论已经重新判过(没测成的项补测了), 那句话

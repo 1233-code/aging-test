@@ -249,8 +249,31 @@ class FanTest(TestCase):
                 )
         finally:
             # 还原起始电平 —— 正常结束 / 取消 / 抛异常都走这里
-            _write_level(path, initial)
-            result.metrics["restored_level"] = initial
+            #
+            # ⚠️ 2026-11-16 复查 (F): **指标不许说假话** ——
+            #   原来不管写成功没成功, 都写 `restored_level = initial`
+            #   ⇒ 风扇还转着(GPIO 停在高电平), 指标却说「已还原成起始值」
+            #   ⇒ 报告上写的是「还原了」, 实际上**风扇还在转** ⇒ 下一轮
+            #   的起始状态跟上一轮不一样 ⇒ 测出来的结论不可比。
+            #   ⇒ 写成功才写 `restored_level`; 失败写 `restore_failed=true`
+            #   + `restored_level` 留空(不写), 让人知道**没收回去**。
+            restored = _write_level(path, initial)
+            if restored:
+                result.metrics["restored_level"] = initial
+            else:
+                # ⚠️ **不许把指标写成「已还原」** —— 风扇还转着呢。
+                #   写成 None 是因为指标表里这一格得让人看得出「没还原」;
+                #   另外单开一个 `restore_failed` 标记, 报告/界面一眼能认。
+                result.metrics["restored_level"] = None
+                result.metrics["restore_failed"] = True
+                try:
+                    await ctx.on_log(
+                        f"[风扇] ⚠ **还原起始电平失败**(写 {path} ← {initial} 没成功) —— "
+                        f"风扇可能还在转; 这一轮的收尾没做干净, 下一轮的起始状态"
+                        f"跟这一轮不一样"
+                    )
+                except Exception:
+                    pass      # 收尾里不许再抛 —— 别把原来的异常盖掉
 
         result.metrics["steps"] = steps
 

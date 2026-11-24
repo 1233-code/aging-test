@@ -50,7 +50,7 @@ MUTATIONS = [
     ),
     (
         "server/clock.py",
-        "    except OSError:",
+        "    except OSError:\n        return \"\"",
         "    except OSError:\n        raise",
         "CLOCK: 读不到文件**直接往上抛** ⇒ 报告导出整个炸掉",
     ),

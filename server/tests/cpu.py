@@ -1146,16 +1146,32 @@ class CPUTest(TestCase):
             result.metrics["start_temp_c"] = round(temp0, 1)
             await ctx.on_log(f"[CPU] 起跑前温度: {temp0:.1f}°C")
             if temp0 >= abort_temp:
-                result.status = "failed"
+                # ⚠️ **2026-11-16 改 (B4): 判 skipped, 不判 failed。**
+                #
+                #   为什么: 推荐顺序里 **gpu 紧挨 cpu、中间只隔 3 秒** ⇒ 这块热
+                #   很可能是**我们自己 3 秒前烤的**(GPU 渲染那一项)⇒ 判「散热
+                #   不合格」是**冤枉板子**。
+                #   而且这一项**压根没加压** ⇒ 关于这块板子的散热能力**一点
+                #   结论都没有** ⇒ 口径跟 tfcard 没插卡 / 网口没出网一样:
+                #   「没测成」= skipped(整轮变 partial ⇒ 不放行, 但也不把好板
+                #   送去返修)。§9.3: 静默的「通过」比明确的「失败」有害得多,
+                #   而**假失败**会把好板子判去返修 —— 一样有害。
+                #   ⚠️ **阈值一个字都没动**(收手线 95℃ / 判定线 85℃ / 默认核数)
+                #      —— 只改「这一项算不算不合格」, 不改「什么时候算超温」。
+                result.status = "skipped"
+                result.metrics["skipped_reason"] = "start_temp_over_abort"
                 result.error = (
-                    f"起跑前 CPU 就已经 {temp0:.1f}°C (≥ 提前收手线 "
-                    f"{abort_temp:.0f}°C) —— 没有加压, 板子自己就烤着。"
-                    f"散热不合格(内核 critical trip 是 110℃, 硬压下去板子会直接重启)"
+                    f"这一项**没测成** —— 起跑前 CPU 就已经 {temp0:.1f}°C "
+                    f"(≥ 提前收手线 {abort_temp:.0f}℃), **没有加压**, "
+                    f"所以测不出这块板子的散热能力(**不等于板子不合格**)。"
+                    f"这块热很可能是**上一项**(GPU 渲染, 紧挨着只隔几秒)刚烤的。"
+                    f"下一步: 让板子凉透再重测这一项(冷板大约 45℃), "
+                    f"或者重测时先跳过 GPU 那一项。"
                 )
                 result.metrics["thermal_abort"] = "是"
                 result.metrics["peak_temp_c"] = round(temp0, 1)
                 peak_temps.append(temp0)
-                await ctx.on_log(f"[CPU] ❌ {result.error}")
+                await ctx.on_log(f"[CPU] ⏭ {result.error}")
                 await ctx.on_progress(100, "起跑前超温, 未执行")
                 evidence.write(0, temp0, await _read_all_zones(), None,
                                note="起跑前就超温, 未加压")
@@ -1234,6 +1250,23 @@ class CPUTest(TestCase):
                     f"峰值 {out['peak_temp']:.1f}°C · exit {out['rc']}"
                 )
 
+                # ⚠️ **2026-11-16 改 (B3): 先看「是不是被取消了」, 再看温度。**
+                #
+                #   原来**先查温度** ⇒ 工人按了「停止」、而这一片刚好冲到 95℃ ⇒
+                #   记成 failed「散热不合格」⇒ **那次的真实原因(工人自己停了)
+                #   被盖掉** ⇒ 报告上写着「板子散热不行」, 其实是我们自己掐的
+                #   ⇒ **好板被判不合格**。
+                #   (旁边的 over_temp 分支早就有「只在正常跑完时判」的保护,
+                #    thermal_abort 这条漏了同样的保护 —— 这就是那个洞。)
+                if out["killed"] or result.status == "stopped":
+                    # 不用裸 terminate/kill —— 子进程是 sudo 起的 root 进程,
+                    # 普通用户对它发信号必然 EPERM。见 kill_proc。
+                    result.status = "stopped"
+                    result.error = _slice_stopped_reason(out.get("reason", ""),
+                                                        label)
+                    all_passed = False
+                    break
+
                 # ── 热保护: 片与片之间查温度 ──
                 #
                 # ⚠️ **看峰值, 不只看最后一次读数** (2026-11-04 修): 板子冲到
@@ -1254,14 +1287,6 @@ class CPUTest(TestCase):
                     all_passed = False
                     break
 
-                if out["killed"] or result.status == "stopped":
-                    # 不用裸 terminate/kill —— 子进程是 sudo 起的 root 进程,
-                    # 普通用户对它发信号必然 EPERM。见 kill_proc。
-                    result.status = "stopped"
-                    result.error = _slice_stopped_reason(out.get("reason", ""),
-                                                        label)
-                    all_passed = False
-                    break
                 if round_rc != 0:
                     # ⚠️ **2026-11-12 补**: 以前这里**只打了一行日志**, `result.error`
                     #   是空的 ⇒ 落到下面的 `result.status = "failed"` ⇒ 报告上
@@ -1355,9 +1380,12 @@ class CPUTest(TestCase):
             result.metrics["temp_zones_now"] = ", ".join(
                 f"{k}={v:.1f}" for k, v in sorted(zones.items()))
 
-        if thermal_abort:
+        if thermal_abort and result.status != "stopped":
             # 超温提前收手 = **板子不合格**(散热扛不住), 但**板子没崩** ——
             # 这正是热保护存在的意义: 判 failed, 而不是让内核重启板子。
+            # ⚠️ **2026-11-16 补 (B3)**: 「工人中途停了」优先 —— 半路停的那次
+            #   跑, 温度不作数(跟 over_temp 一个口径)。这条是**兜底**:
+            #   片与片之间已经先查过取消/停止了, 但多一道不花钱。
             result.status = "failed"
             result.error = (
                 f"CPU 压力超温, 已提前收手 —— {abort_reason}。"

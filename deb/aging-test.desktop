@@ -13,3 +13,17 @@ Categories=Utility;Test;Hardware;
 StartupNotify=true
 StartupWMClass=aging-test
 Keywords=aging;test;factory;hardware;老化;测试;硬件;
+# ⚠️ 右键菜单里多一项「卸载」(2026-11-13) —— 测完之后不想在板子上留下
+#   这个应用时的另一条路(界面上的按钮在**配置页最下面**, 不一定找得到)。
+#   ⚠️ **Terminal=true** —— 脚本要**问一句**才动手(按一下 y 就行, 不用打字;
+#   用户定的规矩: 删除必须确认)。终端开着才有 tty, 没 tty 脚本直接拒绝执行
+#   (宁可不动, 也不闷头删)。
+Actions=Uninstall;
+
+[Desktop Action Uninstall]
+Name=卸载老化测试(保留报告)
+Name[zh_CN]=卸载老化测试(保留报告)
+Comment=删掉应用本身, 报告与历史库保留在 /var/lib/aging-test/reports/
+Comment[zh_CN]=删掉应用本身, 报告与历史库保留在 /var/lib/aging-test/reports/
+Exec=sudo -n /usr/local/sbin/aging-test-uninstall
+Terminal=true

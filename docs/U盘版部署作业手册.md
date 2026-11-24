@@ -14,7 +14,7 @@
 
 ```
 ① 在**同款板子**上打镜像  →  ② 手工烧 ext4 U 盘  →  ③ 插盘双击启动 + 验收
-   scripts/build_usb_image.sh      mkfs.ext4 + cp -a + 权限      启动老化测试 + 六条核对
+   scripts/build_usb_image.sh      mkfs.ext4 + cp -a + 权限      双击打开老化测试 + 六条核对
         ↓                                   ↓                        ↓
    一个镜像目录 ──────────────►  可以烧 N 根盘 ──────────────►  每根盘一份台账
 ```
@@ -77,17 +77,15 @@ bash scripts/build_usb_image.sh --out <目录> --no-venv
 | 出厂断言 | 出厂默认**超过核数**；出厂默认**读不到** | `config.yaml` 的 `defaults.cpu.threads` 写成一个 1~8 的整数 |
 | 旋钮闸门 | 页面旋钮 `min≠1`；旋钮 `max` 超过代码硬上限；前端夹子的常量跟旋钮对不上；旋钮 title 里的「默认 N 核」跟 `config.yaml` 对不上 | 「范围 1~8」这个事实散在**四处**（`static/index.html` 的 min/max、`static/app.js` 的 `THREADS_MIN/MAX`、`server/tests/cpu.py` 的 `MAX_STRESS_THREADS`、`config.yaml` 的 `defaults.cpu.threads`），四处要一起改 |
 | console script 闸门 | `start.sh` 直接调 venv 里的 console script | 一律 `python3 -m`（shebang 写死构建路径 ⇒ 换设备必坏） |
-| 脚本清单 | 整目录拷 `scripts/` ⇒ 打包/部署类脚本上盘 | 排除法（`copy_tree_except` + 9 个排除名），见 §7 红线第 2 条 |
+| 脚本清单 | 整目录拷 `scripts/` ⇒ 打包/部署类脚本上盘 | 排除法（`copy_tree_except` + 一份排除名单），见 §7 红线第 2 条 |
 
 ### 2.3 打完镜像，目录里有什么
 
 ```
 <镜像目录>/
   AGING_USB_MODE          ← U 盘模式标记（start.sh / Python / 两个诊断脚本都认它）
-  启动老化测试            ← 原生二进制（双击就跑；没有 gcc 时这一项会缺）
+  双击打开老化测试            ← 原生二进制（双击就跑；没有 gcc 时这一项会缺）
   start.sh                ← 服务启动脚本（start|stop|restart|status）
-  怎么启动.txt            ← 给工人看的说明（镜像自生成）
-  版本.txt                ← 版本戳（产线一眼认出手上这根盘是哪一版）
   config.yaml  requirements.txt
   server/  static/  docs/    ← docs/ 整个上盘 ⇒ **本手册每根盘上都有一份**
   scripts/                ← 只有「运行时 + 诊断」那几类
@@ -99,7 +97,7 @@ bash scripts/build_usb_image.sh --out <目录> --no-venv
     root/                 ← 解包出来的 sysroot（那批 deb）
 ```
 
-**「打包/部署类」脚本不在里面**（构建脚本用排除法保证，下面这九个）：
+**「打包/部署类」脚本不在里面**（构建脚本用排除法保证，下面这一份）：
 
 ```
 install_deps.sh
@@ -111,7 +109,20 @@ install_desktop_icon.sh
 prepare_for_firmware.sh
 find_pi5_label.py
 probe_rp_gpio_write.py
+uninstall.sh
+calibrate_gpu_benchmarks.py
+clock_sync.sh
 ```
+
+⚠️ **`uninstall.sh` 尤其不能带**（2026-11-16 补）—— 它是「把应用删干净」的脚本（只有 deb 装出来的那份才有删除能力）。U 盘版的「应用」就是**这根盘** ⇒ 盘上永远不该有删除能力：跑一下，连应用带盘上的历史一起没了。
+
+⚠️ **`calibrate_gpu_benchmarks.py` 也不能带**（2026-11-16 复查）—— 它是**开发期标定工具**，`--write` 会**直接重写** `server/tests/gpu_benchmarks.py` 的判定阈值 ⇒ 盘上带着它 = 产线上跑一次就能把**所有板子**的 GPU 判定标准换掉（好板可能判不合格、坏板可能判合格）。
+（构建脚本的排除名单 / 本手册这份名单 / `tests/test_usb_image_anchors.py` 的 `NOT_ON_STICK` —— **三处逐个对账**，少一处那个测试就红。）
+
+⚠️ **`clock_sync.sh` 也不能带**（2026-11-18 补）—— 它是「按 NTP 把**系统时钟**拨准」的 root 脚本，服务只认**绝对路径** `/usr/local/sbin/aging-test-clock-sync`（那是**设备版 deb 装机**时 postinst 装到包外面的）⇒ 盘上这一份**永远用不上**，却是一份「能改系统时钟」的东西躺在可拔可插的介质上。
+⇒ **U 盘版的时钟照样是修过的**（2026-11-18，§9.3.4.2）：第一道防线「开跑前**只读**问 NTP，问到就认下权威时间」+ 第二道防线「轮内时间戳 = 起跑锚点 + 单调钟增量，墙钟中途怎么跳都不影响轮内」—— **这两道都在盘上的服务里，跑得到**。
+⇒ 缺的只是第三步「**拨系统时钟**」：U 盘版上没有那个 helper，也没有 sudoers 规则 ⇒ **GNU `timeout` 走的是墙钟**这个坑（墙钟往前拨 ⇒ 某一项被提前掐断、却算「跑满挂钟」⇒ 静默假通过）**在 U 盘版上仍在**。
+⇒ **工人侧怎么办**：**这一轮跑完之前别连网、别让 NTP 同步**（连网/NTP 同步会顺带拨系统时钟）；真被拨了也没关系 —— **轮内时间戳和总耗时照样是对的**，报告上会**中性**地写一句「这一轮中途系统时钟被校正过」（**不是**红色告警，别当成板子不合格）。
 
 `check_deps.sh` / `check_eth.sh` / `check_usb_selfcontained.py` 那几类「运行时 + 诊断」脚本**照带**（产线上没人能自检等于没有）。理由见 §7。
 
@@ -167,7 +178,7 @@ sudo umount /mnt/aging
 
 ### 4.2 启动
 
-双击盘里的 **「启动老化测试」**（原生二进制）。
+双击盘里的 **「双击打开老化测试」**（原生二进制）。
 
 ⚠️ **别双击 `start.sh`** —— 文件管理器（Nautilus）对可执行的文本文件默认是「显示」而不是「运行」（`executable-text-activation` 默认 `'display'`），这板子也没给 `.sh` 注册默认程序 ⇒ 会用文本编辑器打开源码。
 
@@ -187,7 +198,9 @@ sudo umount /mnt/aging
 | 6 | 盘的身份（**记这个**） | `lsblk -o UUID,LABEL,FSTYPE` | 该盘的 UUID |
 | 7 | 关键工具没缺位 | `bash <盘>/scripts/check_deps.sh` | 末行 `==> ✓ 全部就位, 可以跑测试`（退出码 0）—— **有阻断项缺失时它退出码 1** 并点名缺什么；缺工具 = **这版出厂镜像没带齐**，**不要在板子上 apt 装**，回头找打包的人重做盘 |
 
-`版本.txt` 里还记着构建时间、代码版本、出厂默认核数、代码硬上限、以及「怎么确认手上这根盘是哪一版」的自查命令。
+ℹ️ **镜像里一个给人看的 txt 都不带了**（2026-11-16 用户定的：盘上那几个 txt 不需要，工人知道怎么用就行）
+　—— 「版本.txt」（版本戳）和「怎么启动.txt」（用法说明）**都不再生成** ⇒ 盘上只剩 pip 用的 `requirements.txt`。
+　⇒ **工人怎么用**：双击盘里的「双击打开老化测试」；**启动失败去哪儿看**：本手册。⇒ 上面第 1~5 项自查命令就是这个用途的替代 —— **认盘靠 UUID（表格里第 6 项）+ 出厂默认核数**。
 
 > **「换台板子还起得起吗」那道闸在**打包时**就过了** —— `build_usb_image.sh` 出镜像时
 > 会跑 `scripts/check_usb_selfcontained.py`（逐个 ELF 读 NEEDED，对照**出货镜像基线**
@@ -228,7 +241,7 @@ lsblk -o UUID,LABEL,FSTYPE,MOUNTPOINT     # 或 blkid
 | 盘标签 | `AGING` | 烧录时 `-L AGING` |
 | **UUID** | 文件系统 UUID | `lsblk -o UUID` |
 | 烧录时间 | | 作业记录 |
-| 镜像构建时间 | | `版本.txt` 里那行 |
+| 镜像构建时间 | | 作业记录（镜像里不再有版本戳） |
 | 出厂默认核数 | 应为 `4` | `grep -m1 "threads:" config.yaml` |
 | 旋钮下界 | 应为 `1` | `static/index.html` 那个 `min=` |
 | 验收人 / 结果 | | 作业记录 |
@@ -256,11 +269,11 @@ grep -m1 "threads:" <盘>/config.yaml
 
 | 症状 | 多半是 | 处理 |
 |---|---|---|
-| 双击「启动老化测试」没反应 | 没有那个二进制（构建机没 gcc）或 Nautilus 设置 | 看盘上有没有 `启动老化测试`；没有就用终端 `bash <盘>/start.sh` |
+| 双击「双击打开老化测试」没反应 | 没有那个二进制（构建机没 gcc）或 Nautilus 设置 | 看盘上有没有 `双击打开老化测试`；没有就用终端 `bash <盘>/start.sh` |
 | 终端里跑起来了但浏览器打不开 | 用了 `localhost`（有的机器先解析成 ::1，而服务只听 IPv4） | 改打 `http://127.0.0.1:8000` |
 | 界面显示「服务已关闭」但服务在跑 | 前端脚本挂了（老版本从公网取 Vue） | 看 `logs/server.log` 里有没有 `/api/config` 和 `WebSocket /ws`<br>⚠️ **grep 要带 `-a`**(`grep -a ...`): 万一日志里有 NUL 字节的空洞, **不带 `-a` 的 GNU grep 只会打一行「Binary file … matches」, 把真正的行全吞掉** —— 看着像「日志里没有」, 其实有 80 多条就在那儿 ⇒ 会去追一个**不存在的故障**(2026-11-11 产线盘上实测; 服务启动时会自动把空洞补上, 但**老日志**仍需 `-a`) |
 | 报告上某一项**只写着「不合格」, 原因框是空的** | **旧版本**(2026-11-12 之前): 有的失败路径压根没写原因, 模板只好印「(未记录原因 —— 属实现缺陷)」 | **换新版盘**(原因框会写清「哪一项 / 出了什么事 / 是不是板子的锅 / 下一步做什么」)。⚠️ **空的原因框不是「板子坏了」** —— 旧版里 CPU 项 `stress-ng` 退出码非 0 就属于这种 ⇒ 拿不准就**重测这一项**, 别直接返修。 |
-| fio / glmark2 那两项显示 **error** | 工具起不来（缺共享库） | 盘上 `tools/bin/fio --version` 试一下；`版本.txt` 旁的自检结果；换一根完整的盘 |
+| fio / glmark2 那两项显示 **error** | 工具起不来（缺共享库） | 盘上 `tools/bin/fio --version` 试一下；`bash <盘>/scripts/check_deps.sh` 的自检结果；换一根完整的盘 |
 | 缺工具时给的办法是「sudo bash scripts/install_deps.sh」 | 那是**设备版**的办法，U 盘版不该给（盘上没这个脚本） | 确认 `/api/deps/check` 的 `mode` 是 `usb` 且 `fix_command` 是空 |
 | `/api/history` 500 | 数据根失效（挂载点漂了）或盘被拔了 | `lsblk` 看盘还在不在；应用记设备不记路径 ⇒ 重插即可 |
 | 报告没落到盘上 | 没检测到 U 盘 | 日志里会写「未检测到 U 盘 —— 报告仍在本机 reports/pdf/」 |
@@ -316,7 +329,7 @@ cd <盘> && bash ./start.sh start | stop | restart | status
 | 文件 | 干什么的 |
 |---|---|
 | `scripts/build_usb_image.sh` | 打镜像（§2 的那些关口都在里面） |
-| `scripts/usb_launcher.c` | 「启动老化测试」这个原生二进制（§4.2） |
+| `scripts/usb_launcher.c` | 「双击打开老化测试」这个原生二进制（§4.2） |
 | `scripts/usb_wrapper.sh.tpl` | fio / glmark2 的 wrapper（exec 真二进制之前先设 `LD_LIBRARY_PATH`） |
 | `scripts/check_usb_selfcontained.py` | 静态查「换台板子还能用吗」（解析 ELF，不执行盘里的二进制） |
 | `scripts/check_deps.sh` / `check_eth.sh` | 诊断脚本（U 盘版说 U 盘版的办法） |

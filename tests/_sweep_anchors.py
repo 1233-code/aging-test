@@ -38,6 +38,16 @@ MULTI_OK = "故意多改"
 #: 这本身就是要报的: 锚点查不了 ⇒ 那条变异**从来没被静态验过**。
 NON_LITERAL = []
 
+#: 整个脚本的 MUTATIONS **不是字面量列表**(查不了)—— 2026-11-20 第四轮
+#: 复查补上: 以前这种写法会让 `node.value.elts` 抛 AttributeError ⇒
+#: **整个扫描中断** ⇒ 后面所有脚本一个都没扫 ⇒ 看着像「没问题」。
+SCAN_BROKEN = []
+
+#: **JS 里 from 用了变量**的条目 —— 静态查不了锚点(2026-11-20 第四轮
+#: 复查补上): 以前这些条目**静默跳过** ⇒ 「锚点死了 / 不唯一」没人知道。
+#: ⇒ 现在点出来 ⇒ 并且那些脚本**必须自己**在运行时自检唯一性。
+JS_NON_LITERAL = []
+
 
 def mutations_of(path):
     """(文件, from, to, 说明) 四元组们。
@@ -60,7 +70,18 @@ def mutations_of(path):
         tgt = node.targets[0]
         if not (isinstance(tgt, ast.Name) and tgt.id == "MUTATIONS"):
             continue
-        for e in node.value.elts:
+        # ⚠️ **MUTATIONS 写成表达式会炸**(2026-11-20 第四轮复查补上)——
+        #   `MUTATIONS = BASE + [...]` ⇒ `node.value.elts` 抛
+        #   `AttributeError: 'BinOp' object has no attribute 'elts'`
+        #   ⇒ 而 `main()` 只捕 `SyntaxError` ⇒ **整个扫描直接中断**,
+        #   后面所有脚本**一个都没扫** ⇒ 看着像「没问题」。
+        #   ⇒ 包一层: 查不了就记下来报出来, **不让整个扫描停摆**。
+        try:
+            elts = node.value.elts
+        except AttributeError:
+            SCAN_BROKEN.append((path, "MUTATIONS 不是字面量列表"))
+            continue
+        for e in elts:
             if not isinstance(e, ast.Tuple) or len(e.elts) < 4:
                 continue
             try:
@@ -83,6 +104,14 @@ def js_unescape(s):
         return {'n': '\n', 't': '\t', 'r': '\r', '`': '`',
                 '\\': '\\', '$': '$'}.get(c, c)
     return re.sub(r'\\(.)', repl, s)
+
+
+#: .js 变异脚本里的字面量 —— 反引号模板串 / 双引号串 / 单引号串**都认**。
+#: ⚠️ 原来只认反引号 ⇒ 用 `from: "..."` 写的条目**一条都扫不到**(2026-11-20 补)。
+JS_LITERAL = re.compile(
+    r"(from|to)\s*:\s*(?:`((?:[^`\\]|\\.)*)`"
+    r"|\"((?:[^\"\\]|\\.)*)\""
+    r"|'((?:[^'\\]|\\.)*)')")
 
 
 def js_mutations_of(path):
@@ -114,11 +143,31 @@ def js_mutations_of(path):
         # 模板串里可能有**转义的反引号**(`\``)—— 所以不能简单「到下一个
         # 反引号为止」(那样会在转义的那个上截断, 抠出来的锚点只剩半截)。
         # ((?:[^`\\]|\\.)*) = 允许转义序列, 但不让裸反引号提前收尾。
-        frs = list(re.finditer(r"from:\s*`((?:[^`\\]|\\.)*)`", part))
-        tos = list(re.finditer(r"to:\s*`((?:[^`\\]|\\.)*)`", part))
-        for k, fm in enumerate(frs):
-            to = tos[k].group(1) if k < len(tos) else ""
-            yield rel, js_unescape(fm.group(1)), js_unescape(to), desc
+        #
+        # ⚠️ **2026-11-20 补: 双引号/单引号写的 from 也要扫** —— 原来只认
+        #   反引号模板串 ⇒ 用 `from: "..."` 写的条目**一条都扫不到**
+        #   (本轮 `_mutate_frontend_upload.js` 就有 4 条)⇒ 那 4 条的锚点
+        #   「死了 / 不唯一」都**没人知道**。跟当年「只扫 .py 不扫 .js」
+        #   是同一个洞, 别再留着。
+        frs, tos = [], []
+        # ⚠️ **from 用了变量的条目**(`from: HIST_BTN` 那种)—— 静态**查不了**
+        #   ⇒ 以前它们**静默跳过** ⇒ 锚点死了/不唯一**没人知道**
+        #   ⇒ 现在数一数: `from:` 关键字比找到的字面量 from 多几个 ⇒
+        #   多出来的那些就是「查不了」的(2026-11-20 第四轮复查补上)。
+        n_from_kw = len(re.findall(r"\bfrom\s*:", part))
+        for m in JS_LITERAL.finditer(part):
+            key, text = m.group(1), None
+            for g in (2, 3, 4):
+                if m.group(g) is not None:
+                    text = m.group(g)
+                    break
+            val = js_unescape(text)
+            (frs if key == "from" else tos).append(val)
+        if len(frs) < n_from_kw:
+            JS_NON_LITERAL.append((path, n_from_kw - len(frs)))
+        for k, frm in enumerate(frs):
+            to = tos[k] if k < len(tos) else ""
+            yield rel, frm, to, desc
 
 
 def resolve(rel):
@@ -189,6 +238,19 @@ def main():
     if nosweep:
         print(f"⇒ 另有 {len(nosweep)} 个脚本的变异不是 from→to 形态, "
               f"锚点没法静态查: {', '.join(nosweep)}")
+    if SCAN_BROKEN:
+        print(f"⚠️ **有 {len(SCAN_BROKEN)} 个脚本整个查不了**(MUTATIONS 不是"
+              f"字面量列表)⇒ 它们的锚点从来没被静态验过:")
+        for p, why in SCAN_BROKEN:
+            print(f"    {os.path.basename(p)}: {why}")
+    if JS_NON_LITERAL:
+        _n = sum(n for _, n in JS_NON_LITERAL)
+        print(f"⚠️ **有 {_n} 条 JS 变异的锚点用了变量** ⇒ 静态**查不了** ⇒ "
+              f"它们从来没被静态验过:")
+        for p, n in JS_NON_LITERAL:
+            print(f"    {os.path.basename(p)}: {n} 条")
+        print("    ⇒ 那些脚本**必须自己**在运行时自检锚点唯一性"
+              "(JS 的 `String.replace` 只换第一处 ⇒ 不唯一 = 变异比说明窄)")
     if dead or wide:
         print("⇒ **有变异从来没被验过 / 验的不是说明里那处** —— 别急着报「全抓住」")
         return 1

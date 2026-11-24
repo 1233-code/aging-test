@@ -184,7 +184,10 @@ async def case2():
     check(summary.get("skipped") == 1, "skipped = 1 (单列, 不进 total)",
           summary.get("skipped"))
     check(summary.get("planned") == 3, "planned = 3", summary.get("planned"))
-    check(status == "passed", "整轮判 passed", status)
+    # ⚠️ 2026-11-13 起: 有未测项 ⇒ 整轮判 `partial`, 不判 `passed`
+    #    (「测过的都过了」≠「所有项目都测过了」—— 收货的人只看结论那一句)。
+    check(status == "partial",
+          "整轮判 partial(有 1 项压根没测 ⇒ 不许判 passed)", status)
     acct = (summary.get("passed", 0) + summary.get("failed", 0)
             + summary.get("error", 0) + summary.get("skipped", 0)
             + summary.get("not_run", 0))

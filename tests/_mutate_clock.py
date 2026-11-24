@@ -50,12 +50,14 @@ MUTATIONS = [
     ),
     (
         "server/clock.py",
-        "    if _mode == \"estimated\":\n"
-        "        val = _ref_wall + (time.monotonic() - _ref_mono)\n"
-        "    else:",
-        "    if _mode == \"estimated\":\n"
-        "        val = time.time()\n"
-        "    else:",
+        "    if _mode in (\"estimated\", \"synced\"):\n"
+        "        # 「推算值」和「按 NTP 对齐过的值」**都不看系统时钟** ——\n"
+        "        # 时间线 = 锚点 + 单调钟增量 ⇒ **系统时钟中途怎么跳都不影响**。\n"
+        "        # (2026-11-18: 工人反馈「测试中途连上网同步时间, 记录的时间就乱了」\n"
+        "        #  —— 根因就是这里在 \"wall\" 模式下直接照抄系统时钟。)\n"
+        "        val = _ref_wall + (time.monotonic() - _ref_mono)\n",
+        "    if _mode in (\"estimated\", \"synced\"):\n"
+        "        val = time.time()\n",
         "CLOCK: 判定了是推算值, 却还是用墙钟(倒退 42 天照旧印在报告上)",
     ),
     (
@@ -121,7 +123,7 @@ MUTATIONS = [
     ),
     (
         "server/report.py",
-        "        clock_skew=clock_skew,",
+        "        clock_skew=_plain(clock_skew),",
         '        clock_skew="",',
         "REPORT: 报告里不印时钟横幅(纸面归档的人不知道时间不可信)",
     ),

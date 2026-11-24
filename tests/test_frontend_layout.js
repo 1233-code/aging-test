@@ -148,8 +148,13 @@ section('【5】按钮行为没被改坏 (绑定还在)');
 check(/@click="selectAll\(true\)"/.test(panel), '全选仍绑 selectAll(true)');
 check(/@click="selectAll\(false\)"/.test(panel), '全不选仍绑 selectAll(false)');
 check(/@click="startTest"/.test(panel), '开始测试仍绑 startTest');
-check(/:disabled="!hasAnyEnabled"/.test(panel),
+/* ⚠️ 2026-11-16: 禁用条件后面**多了 `|| starting`** —— 开跑请求在飞的
+ *   时候不许再点(连点会开两轮)。原来那条「一项没勾不许开跑」**没变**,
+ *   只是后面又加了一个条件 ⇒ 断言放宽成「前面那个条件还在」。 */
+check(/:disabled="!hasAnyEnabled(\s*\|\|\s*starting)?"/.test(panel),
       '开始测试仍按 hasAnyEnabled 禁用 (一项没勾不许开跑)');
+check(/:disabled="!hasAnyEnabled\s*\|\|\s*starting"/.test(panel),
+      '开跑请求在飞的时候「开始测试」按不动 (连点会开两轮)');
 
 /* §6.7.3 断开→恢复轮: 工具自己用 xrandr --off/--auto 关一次屏再开回来,
  * 工人**不用动手**; 但关屏那几秒这块屏是黑的 —— 不提前说清楚, 工人会

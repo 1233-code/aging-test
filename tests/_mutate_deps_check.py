@@ -130,13 +130,13 @@ MUTATIONS = [
         "前端: 红条又硬写安装命令(U 盘版那条是错的)",
     ),
     (
-        "static/index.html",
-        "                <div class=\"dep-banner-title\">\n"
-        "                    <span v-if=\"depsInfo.critical_broken && depsInfo.critical_broken.length\">\n"
-        "                        {{ depsInfo.critical_broken.length }} 个关键工具起不来",
-        "                <div class=\"dep-banner-title\">\n"
-        "                    <span v-if=\"false\">\n"
-        "                        {{ depsInfo.critical_broken.length }} 个关键工具起不来",
+        "static/app.js",
+        "            if (info.critical_broken && info.critical_broken.length) {\n"
+        "                return `${info.critical_broken.length} 个关键工具起不来`;\n"
+        "            }\n",
+        "            if (false) {\n"
+        "                return `${info.critical_broken.length} 个关键工具起不来`;\n"
+        "            }\n",
         "前端: 红条标题不认「起不来」这一类(工人只看到「缺」, 照着去装没用)",
     ),
 ]
@@ -163,7 +163,15 @@ def build_copy(dst: str, rel: str, new_text: str):
 
 
 def run_one(work: str):
-    """在副本目录里跑测试。返回 (红了没有, 失败项数, 输出)。"""
+    """在副本目录里跑测试。返回 (红了没有, 失败项数, 输出)。
+
+    ⚠️ **两个测试文件都跑** —— 变异表里有**前端**的变异(static/app.js /
+       static/index.html), 而**后端**那个测试文件看不见前端 ⇒ 光跑它,
+       前端那几条变异永远是「测试还是绿的」⇒ **从来没被验过**
+       (2026-11-23 撞到过: 「前端: 红条标题不认『起不来』这一类」这条
+       变异跑了几十次, 一次都没红过 —— 因为它跑的是后端测试)。
+    ⇒ 现在: **后端测试 + 前端测试都跑**, 任意一个变红就算守住了。
+    """
     env = dict(os.environ)
     env["PYTHONPATH"] = work
     proc = subprocess.run(
@@ -171,7 +179,21 @@ def run_one(work: str):
         capture_output=True, text=True, timeout=300,
     )
     out = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode != 0, out.count("✗"), out
+    red = proc.returncode != 0
+    fails = out.count("✗")
+
+    js_env = dict(os.environ)
+    js_env["AGING_STATIC_DIR"] = os.path.join(work, "static")
+    js = subprocess.run(
+        ["node", os.path.join(REPO, "tests", "test_frontend_deps_banner.js")],
+        cwd=REPO, env=js_env, capture_output=True, text=True, timeout=300,
+    )
+    jout = (js.stdout or "") + (js.stderr or "")
+    out += jout
+    if js.returncode != 0:
+        red = True
+        fails += jout.count("✗")
+    return red, fails, out
 
 
 def main():

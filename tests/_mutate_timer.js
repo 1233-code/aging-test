@@ -210,9 +210,9 @@ const MUTATIONS = [
     {
         name: 'JS: run_started 不起表 (读秒永远不动)',
         file: 'app.js',
-        from: `                    runStartedAt.value = msg.started_at || (Date.now() / 1000);
+        from: `                    runStartedAt.value = msg.started_at || clockNow.value || 0;
                     startClock();`,
-        to: `                    runStartedAt.value = msg.started_at || (Date.now() / 1000);
+        to: `                    runStartedAt.value = msg.started_at || clockNow.value || 0;
                     /* 不起表 */`,
     },
     {
@@ -267,9 +267,21 @@ for (const mut of MUTATIONS) {
     const steps = mut.steps || [{ from: mut.from, to: mut.to }];
     let missing = null;
     let text = orig;
+    let notUnique = null;
     for (const st of steps) {
         if (!text.includes(st.from)) { missing = st.from; break; }
+        /* ⚠️ **锚点必须唯一** —— JS 的 `String.replace` **只换第一处**
+         *   ⇒ 锚点不唯一的话, 这个变异只改了一处 ⇒ **证据不成立**
+         *   (2026-11-20 第四轮复查补上: 这个脚本原先**不自检**)。 */
+        const nHits = text.split(st.from).length - 1;
+        if (nHits !== 1) { notUnique = st.from; break; }
         text = text.replace(st.from, st.to);
+    }
+    if (notUnique !== null) {
+        console.log(`\n✗ ${mut.name}\n   → 锚点在源文件里出现多处, 不唯一 —— `
+            + `这个变异脚本自己写错了(JS 的 replace 只换第一处)`);
+        bad++;
+        continue;
     }
     if (missing !== null) {
         console.log(`\n✗ ${mut.name}\n   → 变异点没找到(源文件变了?): ${missing.slice(0, 60)}...`);

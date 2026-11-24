@@ -38,7 +38,7 @@ from typing import List, Optional, Tuple
 from .base import TestCase, TestContext, TestResult, register
 from ._tools import (find_tool, find_wifi_iface, with_sudo, kill_proc,
                      sudo_hint_if_unavailable, deps_fix_hint,
-                     tool_missing_reason)
+                     tool_missing_reason, tool_exit_reason)
 
 # §11.3: 精确正则, 不做 substring 匹配。
 # **注意**: 行内空白一律用 `[ \t]` 不用 `\s` —— Python 的 `\s` 包含 \n,
@@ -737,8 +737,15 @@ class WiFiTest(TestCase):
                 with_sudo([ip_bin, "link", "set", iface, "down"]), 5
             )
             if rc != 0:
-                await fail_at(1, f"`ip link set {iface} down` 退出码 {rc}: "
-                                f"{(err or '').strip()[:200]}")
+                # ⚠️ 2026-11-16 (E/F): 退出码对工人是天书 ⇒ 走
+                #   `_tools.tool_exit_reason`(唯一口径): 说清「这个码什么意思」
+                #   + 附上原始输出(排障的人要看) + 这一项算不算不合格。
+                await fail_at(1, tool_exit_reason(
+                    rc, tool=f"`ip link set {iface} down`", stage="① 软件开关",
+                    log_tail=(err or "").strip(),
+                    extra="这一步是**我们**让无线接口停一下再开回来 ⇒ 失败说明"
+                          "**这条 IO 链路**有问题(不是「板子不合格」); "
+                          "下一步: 让工人手动确认一下无线开关, 或重测这一项。"))
                 await ctx.on_progress(100, "失败")
                 return result
 
@@ -756,8 +763,12 @@ class WiFiTest(TestCase):
                 with_sudo([ip_bin, "link", "set", iface, "up"]), 5
             )
             if rc != 0:
-                await fail_at(1, f"`ip link set {iface} up` 退出码 {rc}: "
-                                f"{(err or '').strip()[:200]}")
+                await fail_at(1, tool_exit_reason(
+                    rc, tool=f"`ip link set {iface} up`", stage="① 软件开关",
+                    log_tail=(err or "").strip(),
+                    extra="这一步是**我们**让无线接口停一下再开回来 ⇒ 失败说明"
+                          "**这条 IO 链路**有问题(不是「板子不合格」); "
+                          "下一步: 让工人手动确认一下无线开关, 或重测这一项。"))
                 await ctx.on_progress(100, "失败")
                 return await _finish()
             await ctx.on_log("[WiFi]   ✓ down / up 两句都退出 0 —— 驱动响应了命令")
@@ -819,12 +830,15 @@ class WiFiTest(TestCase):
                 return await _finish()
             if nm_managed:
                 # **NetworkManager 按着它** —— 量到的是 NM 的状态机, 不是射频
-                # ⇒ 本项没测到 ⇒ 跳过(不计入通过率, 人工确认放行)。
+                # ⇒ 本项没测到 ⇒ 跳过(不计入通过率, 请**重测**这一项)。
+                # ⚠️ 措辞 (2026-11-16): 以前写「需人工确认放行」—— 工人**没有**
+                #    「放行」的权限(那是质检的事), 他能做的就是**再测一遍**
+                #    ⇒ 提示词必须指向一个**工人做得到的动作**(项目规矩)。
                 await skip_because(
                     "iface_down_nm_managed",
                     f"无线接口 {iface} 管理态起不来(始终 {admin}), 而这个接口由 "
                     "NetworkManager 托管 —— 手工 `ip link set` 会被它按回去, "
-                    "量到的是它的状态机不是射频 ⇒ 本项未测, 需人工确认放行"
+                    "量到的是它的状态机不是射频 ⇒ 本项未测, 请重测这一项"
                 )
                 await ctx.on_progress(100, "跳过")
                 return await _finish()
@@ -842,7 +856,7 @@ class WiFiTest(TestCase):
                 "iface_not_up",
                 f"无线接口 {iface} 管理态是 {admin}(本轮没动过它, 试着拉也拉不起来) "
                 "—— 分不清是「还没初始化完」还是「驱动有毛病」⇒ 本项未测, "
-                "需人工确认放行"
+                "请重测这一项"
             )
             await ctx.on_progress(100, "跳过")
             return result
@@ -908,6 +922,7 @@ class WiFiTest(TestCase):
         scan_cmd_ok = False
         last_out = ""
         last_err = ""
+        last_rc = 0
         retries_done = 0
         scan_ms = 0
 
@@ -934,6 +949,7 @@ class WiFiTest(TestCase):
             )
             scan_ms = int((time.monotonic() - t0) * 1000)
             last_out, last_err = out, err
+            last_rc = rc
             done = _scan_completed(out)
             scan_cmd_ok = (rc == 0) and done
             ssids = _parse_ssids(out)
@@ -969,12 +985,59 @@ class WiFiTest(TestCase):
             )
         else:                                            # 4d 驱动级失败, 无降级
             detail = (last_err or last_out).strip()
-            if "timeout" in last_err:
+            timed_out = ("timeout" in (last_err or "")) or last_rc == 124
+            if timed_out:
                 detail = f"扫描超时 {scan_timeout}s (共试 {retries_done + 1} 次)"
             _apply_degraded()
-            await fail_at(4, f"`iw dev {iface} scan` 驱动级失败: {detail[:300]}")
+            # ⚠️ **2026-11-16 改 (B8)**: 「谁的锅」要先分清 ——
+            #   `iw: Device or resource busy (-16)` 是**有人占着射频**
+            #   (NetworkManager 正在用它 / 另一个进程在扫) ⇒ 那是**环境/工位**
+            #   的问题, 不是板子坏了。NM 托管的判定(⓪ 就算出来了)一直**没用
+            #   在这里** ⇒ 这一条**每轮都会走** ⇒ 每次都判 failed ⇒ **好板子
+            #   被反复误杀**。
+            #   ⇒ 按这一项自己已有的规矩(「我们动过它吗」): NM 托管 / busy /
+            #     超时 ⇒ **skipped**(这一项没测成, 整轮 partial ⇒ 不放行,
+            #     但**不冤枉好板子**); 别的错(驱动真报错) ⇒ 才判 failed。
+            low = detail.lower()
+            radio_busy_err = ("device or resource busy" in low
+                              or "resource busy" in low
+                              or "device busy" in low
+                              or last_rc == -16)
+            if radio_busy_err or timed_out or nm_managed:
+                if radio_busy_err:
+                    reason_code = "scan_busy"
+                    who = ("有人正占着这块射频(NetworkManager 或别的进程在扫) "
+                           "⇒ 这是**工位/环境**的事, 不是板子坏了")
+                elif timed_out:
+                    reason_code = "scan_timeout"
+                    who = ("扫描超时 ⇒ 这条**没测成**(不是板子不合格); "
+                           "工位射频忙/驱动慢都会这样")
+                else:
+                    reason_code = "nm_managed_scan"
+                    who = ("这个接口由 NetworkManager 托管 ⇒ 扫描由它说了算, "
+                           "失败多半不是板子的锅")
+                await skip_because(
+                    reason_code,
+                    f"这一项**没测成** —— `iw dev {iface} scan` 失败: "
+                    f"{detail[:200] or '(没有输出)'}。{who}。"
+                    f"下一步: 重测这一项(或者让工位把 NetworkManager 对这块"
+                    f"射频的占用停掉)。"
+                )
+                await ctx.on_progress(100, "跳过")
+                # ⚠️ 动过接口就把它恢复回去(见 `_finish` 的说明)——
+                #   留着 DOWN 会让下一轮又看到「接口起不来」⇒ 自我强化。
+                return await _finish()
+            # ⚠️ 2026-11-16 (E/F): 退出码同样走 `_tools.tool_exit_reason`
+            #   (唯一口径) —— 前面那几条归因(busy/超时/NM 托管)都排除了,
+            #   剩下的才是**驱动真的报错** ⇒ 这一项判不合格。
+            await fail_at(4, tool_exit_reason(
+                last_rc, tool=f"`iw dev {iface} scan`", stage="④ 射频扫描",
+                log_tail=detail,
+                extra="前面的几种「环境占着射频」都已经排除了 ⇒ 这一次是"
+                      "**驱动真的报错** ⇒ 这一项**不合格**(不是「板子合格」"
+                      "也不是「没测成」); 下一步: 换一块板子复测, 或查驱动/固件。"))
             await ctx.on_progress(100, "失败")
-            return result
+            return await _finish()
 
         await ctx.on_progress(100, "完成")
         # 收尾: 动过接口就把它恢复回去(见 `_finish` 的说明)

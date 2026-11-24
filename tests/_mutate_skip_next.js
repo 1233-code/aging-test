@@ -38,8 +38,8 @@ const MUTATIONS = [
     {
         name: 'JS: 「下一项」打的是 /api/test/stop (工人想跳一项, 实际整轮没了)',
         file: 'app.js',
-        from: `const r = await fetch('/api/test/next', { method: 'POST' });`,
-        to: `const r = await fetch('/api/test/stop', { method: 'POST' });`,
+        from: `const r = await fetch('/api/test/next', { method: 'POST' }).catch((e) => {`,
+        to: `const r = await fetch('/api/test/stop', { method: 'POST' }).catch((e) => {`,
     },
     {
         name: 'JS: 「下一项」不弹确认框 (按错一下就白跳一项)',
@@ -59,7 +59,7 @@ const MUTATIONS = [
                 '确定停止整轮测试?\\n\\n' +
                 '· 当前这一项和后面所有项都会记为「跳过」(没测成)\\n' +
                 '· 收尾后直接跳到结果页\\n' +
-                '· 已经测出来的通过/失败**不会被抹掉**'
+                '· 已经测出来的通过/失败不会被抹掉'
             )) return;
 `,
         to: ``,
@@ -67,7 +67,8 @@ const MUTATIONS = [
     {
         name: 'JS: 跳过原因的标签不分「用户主动」和「环境原因」',
         file: 'app.js',
-        from: `const skipReasonLabel = (code) => SKIP_REASON_LABEL[code] || '环境原因跳过';`,
+        from: `const skipReasonLabel = (code) => SKIP_REASON_LABEL[code]
+            || SKIP_REASON_LABEL_EXTRA[code] || '环境原因跳过';`,
         to: `const skipReasonLabel = (code) => '环境原因跳过';`,
     },
     {
@@ -75,7 +76,8 @@ const MUTATIONS = [
         file: 'app.js',
         from: `const skipReasonNote = (code) => SKIP_REASON_LABEL[code]
             ? '不计入通过率, 需要的话可以重测这一项'
-            : '不计入通过率, 建议处理工位环境后复测';`,
+            : (SKIP_REASON_NOTE_EXTRA[code]
+               || '不计入通过率, 建议处理工位环境后复测');`,
         to: `const skipReasonNote = (code) => '不计入通过率, 建议处理工位环境后复测';`,
     },
     {
@@ -136,6 +138,16 @@ for (let i = 0; i < MUTATIONS.length; i++) {
     const orig = fs.readFileSync(p, 'utf8');
     if (!orig.includes(mut.from)) {
         console.log(`\n✗ ${mut.name}\n   → 变异点没找到(源文件变了?): ${mut.from.slice(0, 60)}...`);
+        bad++;
+        continue;
+    }
+    /* ⚠️ **锚点必须唯一** —— JS 的 `String.replace` 只换**第一处**,
+     * 锚点不唯一时变异比说明里写的**窄**(只坏了一处)⇒
+     * 「测试红了」可能是因为别的原因 ⇒ 证据不成立。 */
+    const n = orig.split(mut.from).length - 1;
+    if (n > 1) {
+        console.log(`\n✗ ${mut.name}\n   → 变异点**不唯一**(${n} 处) ⇒ 证据不成立: `
+            + mut.from.slice(0, 60));
         bad++;
         continue;
     }

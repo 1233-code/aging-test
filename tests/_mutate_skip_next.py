@@ -79,13 +79,13 @@ MUTATIONS = [
     (
         "server/runner.py",
         '                    status="skipped",\n'
-        '                    started_at=clock.now(),\n'
-        '                    finished_at=clock.now(),\n'
+        '                    started_at=self._now(),\n'
+        '                    finished_at=self._now(),\n'
         '                    duration_sec=0.0,\n'
         '                    metrics={"skipped_reason": "aborted_by_user"},\n',
         '                    status="stopped",\n'
-        '                    started_at=clock.now(),\n'
-        '                    finished_at=clock.now(),\n'
+        '                    started_at=self._now(),\n'
+        '                    finished_at=self._now(),\n'
         '                    duration_sec=0.0,\n'
         '                    metrics={"skipped_reason": "aborted_by_user"},\n',
         "剩余项: 补进库的行是 stopped (界面上和报告里看到的是「没跑完」, "

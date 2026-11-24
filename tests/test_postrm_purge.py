@@ -99,6 +99,10 @@ def run_postrm(tmp: Path, env_extra: dict, files_file: Path) -> str:
     env["DESTDIR"] = str(tmp / "root")
     env["AGING_TEST_FILES_FILE"] = str(files_file)
     env["AGING_TEST_DATA_DIR"] = str(tmp / "root" / "var" / "lib" / "aging-test")
+    # ⚠️ **清单的权限要照生产的样子**(2026-11-16): postinst 落的是
+    #   root:root 0644; 沙箱里 write_text 会跟着 umask 落成 664(组可写)
+    #   ⇒ postrm 的「组/他人不可写」判据会拒认它 ⇒ 测的就不是生产那条路了。
+    files_file.chmod(0o644)
     r = subprocess.run(["bash", str(POSTRM), "purge"],
                        capture_output=True, text=True, timeout=120, env=env)
     if r.returncode != 0:
@@ -247,6 +251,53 @@ check("/etc/*" not in POSTRM.read_text(encoding="utf-8"),
 for must in ["/usr/bin/*", "/usr/lib/*", "/usr/sbin/*", "/bin/*"]:
     check(must in POSTRM.read_text(encoding="utf-8"),
           f"白名单里有 {must}")
+
+section("⑥ 清单在**工人能改的目录**里 —— 一个文件都不删 (2026-11-16 堵的洞)")
+#
+# 病根: 清单原来放在数据目录(/var/lib/aging-test, 属工人) ⇒ 工人能改它,
+#       而 postrm 是**拿 root 权限**按它 rm 系统文件的 ⇒ 工人算一份
+#       sha256 写进去, 就能让 root 删掉 /usr/bin 下的任意文件。
+# ⇒ 现在: 清单必须放在**工人动不了的地方**, 且 postrm 自己还要验一遍
+#   (属主 = 跑它的人 / 文件与所在目录组和他人不可写) ⇒ 不满足就不删。
+
+with tempfile.TemporaryDirectory(prefix="aging-postrm-") as td:
+    tmp = Path(td)
+    env = make_env(tmp, {"pkg-ours": "deinstall ok config-files"})
+    root = tmp / "root"
+    (root / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+    victim = root / "usr" / "bin" / "tool-victim"
+    victim.write_text("victim-bytes\n", encoding="utf-8")
+
+    # 清单放在一个**别人能写**的目录里 (模拟数据目录那种属工人的地方)
+    evil_dir = tmp / "worker-owned"
+    evil_dir.mkdir(exist_ok=True)
+    evil_dir.chmod(0o777)
+    evil_file = evil_dir / ".installed-tools.files"
+    evil_file.write_text(
+        f"pkg-ours\t{sha256_of(victim)}\t/usr/bin/tool-victim\n",
+        encoding="utf-8")
+
+    out = run_postrm(tmp, env, evil_file)
+    check(victim.exists(),
+          "清单所在目录别人能写 ⇒ 文件**一个都没删** (不能按工人写的清单删)")
+    check("不可信" in out or "一个文件都不删" in out or "删了 0 个" in out,
+          "日志里明说了为什么不删", out[:400])
+
+section("⑦ 清单的**默认位置**不在工人能改的目录里")
+
+_postrm_text = POSTRM.read_text(encoding="utf-8")
+_postinst_text = (REPO / "deb" / "postinst").read_text(encoding="utf-8")
+check("/usr/lib/aging-test/.installed-tools.files" in _postrm_text,
+      "postrm 的清单默认路径是代码根(root 所有)")
+check("$PREFIX/.installed-tools.files" in _postinst_text,
+      "postinst 把清单写到代码根(root 所有)")
+check("$DATA_DIR/.installed-tools.files" not in _postinst_text.replace(
+      "$LEGACY_FILES_FILE", ""),
+      "postinst 不再把清单写进数据目录(工人能改的地方)")
+check("manifest_trusted" in _postrm_text,
+      "postrm 自己会验这份清单可不可信")
+check("stat -c %u" in _postrm_text,
+      "验的是**属主**(属主不是跑它的人就不信)")
 
 section("⑤ postrm 用的是可靠的那个判据")
 

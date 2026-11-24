@@ -20,8 +20,10 @@
 """
 import asyncio
 import csv
+import io
 import os
 import shutil
+import time
 from typing import Callable, List, NamedTuple, Optional
 
 from . import storage
@@ -220,13 +222,82 @@ def _index_key(row: List[str]) -> str:
     return f"{sn}|{span.split(' ~ ')[0]}"
 
 
+class IndexUnreadable(Exception):
+    """INDEX.csv **读不出来**(坏字节 / 半截文件) —— 别把它当「空表」。
+
+    ⚠️ 2026-11-16: 以前 read_index 把读不出来一律当「空表」⇒
+      update_index 接着把**只有新的一行**写回去 ⇒ **整张索引被清空**
+      ⇒ 工人前面几十轮的归档记录**全没了**, 而界面上看不出来。
+    """
+
+
 def read_index(path: str) -> List[List[str]]:
-    """读出 INDEX.csv 现有的行(读不到就当空表)。"""
+    """读出 INDEX.csv 现有的行。
+
+    · **文件不在** ⇒ 空表(正常: 第一轮导出时就是空的);
+    · **文件在但读不出来**(坏字节) ⇒ 抛 `IndexUnreadable`
+      ⇒ 调用方负责**改名隔离**(不删), 并用**容错解码**把能认出来的行捞回来。
+    """
     try:
         with open(path, newline="", encoding="utf-8-sig") as f:
             return [r for r in csv.reader(f) if r]
-    except (OSError, UnicodeDecodeError, csv.Error):
+    except FileNotFoundError:
         return []
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise IndexUnreadable(str(e))
+
+
+def _read_index_tolerant(path: str) -> List[List[str]]:
+    """容错读法: 解码不出来的字节**替换掉**, 坏掉的那些行丢掉, 其余留下。
+
+    ⚠️ 为什么值得多这一步: 坏掉的往往只是**个别字节**(断电时写到一半),
+      整张表不是全废 ⇒ 能捞回几行是几行 ⇒ 归档不至于整段归零。
+
+    ⚠️ **NUL 字节要先清掉**: `csv.reader` 遇到 NUL 直接抛
+      (`line contains NUL`) ⇒ 整张表都读不出来 ⇒ 后面那些**好的行**
+      白白丢了。⇒ 先把 NUL 去掉再解析; 还抛错就**逐行**兜底解析。
+    """
+    out: List[List[str]] = []
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return out
+    text = raw.decode("utf-8-sig", errors="replace").replace("\x00", "")
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline="")))
+    except csv.Error:
+        rows = []
+        for ln in text.splitlines():
+            try:
+                rows.append(next(csv.reader([ln])))
+            except (csv.Error, StopIteration):
+                continue
+    for r in rows:
+        if not r:
+            continue
+        joined = "".join(r)
+        if not joined.strip():
+            continue
+        if "�" in joined:      # 替换字符 ⇒ 这行里有坏字节 ⇒ 丢
+            continue
+        out.append(r)
+    return out
+
+
+def _quarantine_index(path: str) -> str:
+    """把坏掉的 INDEX.csv **改名隔离**(不删) —— 返回隔离件的路径。
+
+    跟 `server/db.py` 对坏历史库的处理一个路子: **改名, 不删** ——
+    人工还能捞, 而且下次看到的是干净的一份, 不会反复坏。
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = f"{path}.corrupt-{stamp}"
+    try:
+        os.replace(path, dest)
+    except OSError:
+        return ""
+    return dest
 
 
 def write_index(path: str, rows: List[List[str]]) -> None:
@@ -254,7 +325,24 @@ def update_index(report_dir: str, row: List[str],
     返回索引文件的完整路径。
     """
     path = os.path.join(report_dir, index_name)
-    rows = read_index(path)
+    try:
+        rows = read_index(path)
+    except IndexUnreadable as e:
+        # ⚠️ **2026-11-16 修**: 索引读不出来(坏字节)时, 以前是当「空表」
+        #   ⇒ 这一写就把**整张索引**换成了只有新的一行 ⇒ 工人几十轮的归档
+        #   记录**凭空消失**, 而界面上一点动静都没有。
+        #   ⇒ 现在: ① 先**改名隔离**(不删); ② 用容错解码把能认的行捞回来;
+        #     ③ 再写新索引。隔离不了(只读盘?) ⇒ **不写**(宁可不写,
+        #     也不能把人家几十轮的记录清掉)。
+        salvaged = _read_index_tolerant(path)
+        dest = _quarantine_index(path)
+        if not dest:
+            raise RuntimeError(
+                f"INDEX.csv 读不出来({e})而且**隔离不了** ⇒ 不写索引"
+                "(宁可不写, 也不能把已有的归档清掉)")
+        print(f"[U盘] ⚠ INDEX.csv 坏掉了({e}) —— 已**改名隔离**(没删): {dest};"
+              f"捞回来 {len(salvaged)} 行", flush=True)
+        rows = salvaged
     # ⚠️ 读回来的**第一行是表头**(写的时候写进去的) ⇒ 写回前要先摘掉,
     #    否则每写一次表头就多一行(第二次写完表头就有两行了)。
     if rows and list(rows[0]) == list(INDEX_HEADER):
@@ -289,7 +377,9 @@ def build_index_row(run: dict, filename: str) -> List[str]:
     return [
         sn,
         f"{fmt_time(run.get('started_at'))} ~ {fmt_time(run.get('finished_at'))}",
-        status_conclusion(run.get("status") or ""),
+        status_conclusion(run.get("status") or "",
+                          failed=s.get("failed", 0) or 0,
+                          error=s.get("error", 0) or 0),
         f"通过 {passed}/{total} (已测 {total} 项 / 共勾选 {planned} 项)",
         filename,
     ]

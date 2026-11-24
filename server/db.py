@@ -37,6 +37,39 @@ PROBE_MAX_BYTES = 256 * 1024 * 1024
 LOCKED_PREFIX = "locked"
 LOCKED_REASON = LOCKED_PREFIX + ": 库正被别的进程占着(不是坏了) —— %s"
 
+#: 「这一条记录被合并了」的观察者 —— **由 main.py 在启动时挂上**。
+#: ⚠️ **为什么要有这个钩子**: 父轮被重测合并之后, 跟这一轮有关的
+#: **附加产物**(比如「已经传上去了」这个状态)会**变成过时的**。
+#: ⇒ 那些产物归各自的模块管, 但**触发时机**只有数据库层知道
+#: (`apply_merge()` 是「父轮被合并」这件事**唯一**的库层入口)。
+#: ⇒ 所以这里留一个**中性的**钩子, 由上层去挂真正的动作。
+#: ⚠️ **钩子的名字必须中性** —— 这个文件里**不许出现任何具体功能的名词**
+#:   (回归里有一道「扫本文件源码」的自查): 一来
+#:   本模块**不能反向 import** 那些模块(会成环), 二来那儿有个硬看护
+#:   「runner 里不许出现自动发送的字样」, 名字带偏了容易把那道看护破掉。
+_merge_observer = None
+
+
+def set_merge_observer(fn) -> None:
+    """挂上「父轮被合并」的观察者(传 None 取消)。
+
+    ⚠️ **观察者出错不许影响合并结果** —— 合并才是正事, 附加产物
+    作废不了只是界面上多显示一个旧状态。
+    """
+    global _merge_observer
+    _merge_observer = fn
+
+
+def _notify_merge(run_id: int) -> None:
+    """通知观察者「这一条记录被合并了」。观察者不在/出错 ⇒ 都当没事。"""
+    fn = _merge_observer
+    if fn is None:
+        return
+    try:
+        fn(run_id)
+    except Exception as e:                       # noqa: BLE001
+        print("[db] 合并观察者出错(不影响合并结果): %r" % (e,))
+
 
 def _looks_locked(exc: Exception) -> bool:
     """这个异常是不是「库被占着」(而不是「库坏了」)。
@@ -77,7 +110,7 @@ CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at REAL NOT NULL,
     finished_at REAL,
-    status TEXT NOT NULL,        -- running / passed / failed / stopped / error
+    status TEXT NOT NULL,        -- running / passed / partial / failed / stopped / error
     config_json TEXT,
     summary_json TEXT,
     mini_of INTEGER,            -- mini-run 模式: 指向父 run id (NULL = full run)
@@ -367,6 +400,16 @@ def decide_run_status(summary: dict) -> str:
          剩下 7 项」会被判成 `passed` —— **假通过**: 一台只测了三项的机器
          拿着「整体通过」出货(§9.3: 静默的「通过」比明确的「失败」有害得多)。
       ③ 一项都没出结论(`total == 0`) → `skipped`(§9.2: **不得**判 passed)
+      ③' **有未测项**(`skipped > 0`) → `partial`(2026-11-13 用户提的)
+         —— 「9 项测过都过了 + 2 项压根没测」**不许**再判 `passed`:
+         报告上写着「整体通过」, 收货的人会以为**所有项目都测过了**,
+         其实有项目根本没测(用户原话: 「很容易误导以为所有项目都通过了,
+         其实是有项目压根没测」)。
+         ⚠️ **不是 `failed`** —— 跳过多半是**环境原因**(卡没插 / 网线没插 /
+         这一项不适用), 不是板子的锅 ⇒ 不拿它判板子不合格(误杀好板);
+         但**也不再是最轻的「通过」** —— 结论要明写「有未测项」。
+         ⚠️ 排在 `stopped` 之后: 工人按了「停止」(aborted)那批项也是 skipped,
+         但那是**整轮没跑完**, 比「环境原因跳过」更重, 已经归 stopped。
       ④ 其余 → `passed`
 
     为什么单独拎出来一个函数: 这一段口径以前在**两个地方**各写了一遍
@@ -390,6 +433,10 @@ def decide_run_status(summary: dict) -> str:
         return "stopped"
     if total == 0:
         return "skipped"
+    if (summary.get("skipped", 0) or 0) > 0:
+        # ⚠️ **有未测项 ⇒ 整轮不能叫「整体通过」**(2026-11-13 用户提的):
+        #    「测过的都过了」≠「所有项目都测过了」—— 收货的人只看结论那一句。
+        return "partial"
     return "passed"
 
 
@@ -450,6 +497,24 @@ class Database:
             )
             await db.commit()
             return cur.lastrowid
+
+    @staticmethod
+    async def latest_root_run_id():
+        """库里**最近**的那一轮(归档记录, 不含重测轮)的 id —— 没有就 None。
+
+        ⚠️ **为什么要它**(§7.7, 2026-11-23 用户定的):
+            **补测只对「当轮」开放** —— 历史记录里的补测入口撤了, 后端也不许
+            对**更早的轮次**开补测。判据 = 「这是不是库里最新建的那一轮」。
+
+        ⚠️ **按 id 排, 不按 updated_at 排** —— 「最近」说的是**什么时候跑的**,
+            不是「什么时候被人动过」(重导个 PDF 也会动 updated_at)。
+        """
+        async with aiosqlite.connect(_db_path()) as db:
+            cur = await db.execute(
+                "SELECT id FROM runs WHERE mini_of IS NULL ORDER BY id DESC LIMIT 1"
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
 
     @staticmethod
     async def set_pdf_path(run_id: int, pdf_path: str):
@@ -729,12 +794,13 @@ class Database:
         """
         async with aiosqlite.connect(_db_path()) as db:
             cur = await db.execute(
-                "SELECT config_json FROM runs WHERE id=?", (run_id,)
+                "SELECT config_json, summary_json FROM runs WHERE id=?", (run_id,)
             )
             row = await cur.fetchone()
             if not row:
                 return None
             config_json = row[0]
+            prev_summary_json = row[1] if len(row) > 1 else None
 
             cur = await db.execute(
                 "SELECT test_name, status, metrics_json FROM results WHERE run_id=?",
@@ -804,6 +870,17 @@ class Database:
                             or (total + counts["skipped"] + counts["not_run"])),
             }
 
+            # ⚠️ 2026-11-16: **「有几项的结果没存进历史库」这条留痕要带走** ——
+            #   重算 summary 是从**库里的行**重新数出来的 ⇒ 那些**没写进去**
+            #   的项自然不在数里 ⇒ 这一条会凭空消失 ⇒ 读者以为「历史是齐的」。
+            #   ⇒ 从上一份 summary 里把它**原样搬过来**(它是事实, 不是数)。
+            try:
+                prev_summary = json.loads(prev_summary_json) if prev_summary_json else {}
+            except (TypeError, ValueError):
+                prev_summary = {}
+            if isinstance(prev_summary, dict) and prev_summary.get("db_write_failures"):
+                summary["db_write_failures"] = prev_summary["db_write_failures"]
+
             # 轮级判定(§9.2 + §9.3) —— 口径只留一处:
             # `decide_run_status()` 跟 runner 收尾时用的是**同一个函数**
             # (见那个函数的说明: 两处各写一遍, 迟早走歪)。
@@ -834,6 +911,11 @@ class Database:
                 (status, json.dumps(summary, ensure_ascii=False), clock.now(), run_id)
             )
             await db.commit()
+            # ⚠️ **合并完成 ⇒ 通知观察者**(见上面 `set_merge_observer`)——
+            #   跟这一轮有关的**附加产物**会因此变成过时的(比如「已经传上
+            #   去了」那个状态)⇒ 由各自模块去作废。
+            #   ⚠️ **放在 commit 之后** —— 合并没落库就不算合并。
+            _notify_merge(run_id)
             cur = await db.execute(
                 "SELECT retest_count FROM runs WHERE id=?", (run_id,)
             )
@@ -907,7 +989,7 @@ class Database:
         async with aiosqlite.connect(_db_path()) as db:
             cur = await db.execute(
                 "SELECT id, started_at, finished_at, status, summary_json, mini_of, error, "
-                "sn, pdf_path, updated_at, retest_count "
+                "sn, operator, pdf_path, updated_at, retest_count "
                 "FROM runs" + where +
                 " ORDER BY COALESCE(updated_at, started_at) DESC LIMIT ?",
                 (limit,)
@@ -921,9 +1003,16 @@ class Database:
                     "mini_of": r[5],
                     "error": r[6],
                     "sn": r[7],
-                    "pdf_path": r[8],
-                    "updated_at": r[9],
-                    "retest_count": r[10] or 0,
+                    # ⚠️ **「测试人员」这一列** (2026-11-17): 归档的人第一眼
+                    #   想看的就是「谁测的」—— 原来它只在展开详情里才有,
+                    #   列表上一眼看不出来 ⇒ 找「昨天谁测的这些板子」只能
+                    #   一条条点开。**字段本来就在库里、也一直在写**
+                    #   (runs.operator), 只是这个 SELECT 没带它 ⇒
+                    #   **不改表结构、不改历史数据**, 只是多读一列。
+                    "operator": r[8] or "",
+                    "pdf_path": r[9],
+                    "updated_at": r[10],
+                    "retest_count": r[11] or 0,
                 }
                 for r in rows
             ]

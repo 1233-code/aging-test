@@ -127,6 +127,18 @@ check(got["level"] == "critical", "100 MB ⇒ 升级措辞", got)
 check("记不下来" in got["message"], "升级后说清「结果可能记不下来」", got["message"])
 check("还能正常测" in got["message"], "升级后**仍然**先讲「还能正常测」", got["message"])
 
+# ⚠️ 2026-11-16 (E2): 这句话是**直接印在界面上的纯文本** ⇒
+#   ① 不许留 markdown 的 `**` —— 界面不渲染 markdown, 工人看到的是星星号;
+#   ② 不许写「历史库」那三个字 —— 工人读到「历史库写不进去」会直接以为
+#      「这根盘不能用了」(盘是好的, 只是这一轮有几行没写进去)。
+for free_mb in (500, 100):
+    got = with_free(free_mb, lambda: disk_space.disk_warning(), usb=True)
+    msg = got["message"] if got else ""
+    check("**" not in msg,
+          f"{free_mb} MB: 句子里没有 markdown 的 `**`(界面不渲染它)", msg)
+    check("历史库" not in msg,
+          f"{free_mb} MB: 句子里没有「历史库」三个字(工人会以为盘不能用了)", msg)
+
 # ══════════════════════════════════════════════════════════════════════
 section("【5】**只管 U 盘版** —— 设备版/本地部署一条提醒都不出")
 # ══════════════════════════════════════════════════════════════════════

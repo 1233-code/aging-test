@@ -203,9 +203,25 @@ def main():
     #    工人第一眼看的还是标题(「缺失 3 个关键工具」会让人去装, 装没用)。
     title_block = banner[banner.find("dep-banner-title"):]
     title_block = title_block[:title_block.find("</div>")]
-    check('v-if="depsInfo.critical_broken' in title_block,
-          "红条**标题**按「起不来」分(不是一律说「缺」)",
+    # ⚠️ 2026-11-16: 标题的**分支搬到 app.js 里算**(depsBannerTitle)——
+    #   index.html 这边只渲染 {{ depsBannerTitle }}。分工变了, 但
+    #   **「标题按「起不来」分」这条要求一个字没变** ⇒ 断言跟着搬家。
+    check("depsBannerTitle" in title_block,
+          "红条标题渲染的是算出来的 depsBannerTitle",
           f"title={title_block[:160]!r}")
+    import re
+    title_code = re.sub(r"<!--[\s\S]*?-->", "", title_block)
+    check("critical_missing.length" not in title_code,
+          "标题不再直接印「缺失 N 个」(那串数是算出来的, 不是写死的)",
+          f"title={title_code[:160]!r}")
+    app_js = open(os.path.join(REPO, "static", "app.js"), encoding="utf-8").read()
+    dj = app_js[app_js.find("const depsBannerTitle"):]
+    dj = dj[:dj.find("\n        });")]
+    check("critical_broken" in dj and "起不来" in dj,
+          "红条**标题**按「起不来」分(不是一律说「缺」)",
+          f"title={dj[:200]!r}")
+    check("critical_missing" in dj and "缺失" in dj,
+          "红条标题也认「缺失」那一档", f"title={dj[:200]!r}")
     check("depsInfo.fix_command" in banner, "红条用后端给的 fix_command")
     check("sudo bash scripts/install_deps.sh" not in banner,
           "红条里不再硬写安装命令(U 盘版那条是错的)")

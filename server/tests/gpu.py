@@ -69,7 +69,8 @@ from typing import List, NamedTuple, Optional, Tuple
 
 from .base import TestCase, TestContext, TestResult, register
 from ._tools import (find_tool, kill_proc, run_cmd, sudo_hint_if_unavailable,
-                     with_sudo, deps_fix_hint, tool_missing_reason)
+                     with_sudo, deps_fix_hint, tool_missing_reason,
+                     tool_exit_reason)
 from .gpu_benchmarks import (
     BENCHMARKS, build_bench_args, expected_identities, identity as scene_identity,
 )
@@ -559,17 +560,25 @@ def _judge_round(
     # 该查环境 / 重测(§9.3)。所以这一条排在 `rc != 0` **前面** —— 后者
     # 判 failed 的前提是「它真的跑起来过、渲染过场景、然后崩了」(那是真证据)。
     if not rendered and score is None:
+        # ⚠️ 2026-11-16 (E/F): 退出码走 `_tools.tool_exit_reason`(唯一口径)
+        #   —— 「exit code = -1」对工人是天书, 助手会说清这个码什么意思。
         return "error", (
-            f"{tag}glmark2 **一个场景都没渲染出来**就退出了 (exit code = {rc}) —— "
+            f"{tag}glmark2 **一个场景都没渲染出来**就退出了 —— "
             f"**工具/环境没跑起来, 这一项没测成**。\n"
-            f"常见原因: sudo 提权没成功 / 图形会话连不上 / 二进制起不来。\n"
-            f"**不是「板子不合格」** —— 不判 failed(§9.3: 不冤枉被测设备)。\n"
-            f"输出末尾:\n{out}"
+            + tool_exit_reason(
+                rc if rc is not None else -1, tool="glmark2-es2",
+                stage="GPU 渲染", log_tail=out,
+                extra="常见原因: sudo 提权没成功 / 图形会话连不上 / 二进制起不来。\n"
+                      "**不是「板子不合格」** —— 不判 failed(§9.3: 不冤枉被测设备)。")
         )
 
     if rc != 0:
         return "failed", (
-            f"{tag}glmark2 异常退出, exit code = {rc}。输出末尾:\n{out}"
+            f"{tag}glmark2 异常退出 —— **这一项不合格**(它真的跑起来过、"
+            f"渲染过场景, 然后崩了 ⇒ 这是真证据, 不冤枉也不放过)。\n"
+            + tool_exit_reason(
+                rc, tool="glmark2-es2", stage="GPU 渲染", log_tail=out,
+                extra="下一步: 换一块板子复测, 或查散热/驱动/固件。")
         )
 
     if score is None:
@@ -835,6 +844,17 @@ def _build_session_env(info: Optional[_XAuth] = None) -> dict:
     return env
 
 
+class _ProbeToolCrashed(Exception):
+    """**探测工具自己崩了** —— 不是「连不上」。
+
+    ⚠️ **2026-11-16 改 (B5)**: 以前这里直接 `return False, "探测工具自己报错
+    了"` ⇒ 前置检查判「不满足」⇒ 整项记 `error` ⇒ **轮级仍是 failed**
+    ⇒ 项里写着「不等于板子不合格」, 轮级却说「不合格」—— **自相矛盾**,
+    而且**冤枉好板子**(错的不是板子, 是探测工具)。
+    ⇒ 现在抛这个异常, 由调用方把它归到「判不了」(skipped) 那一边。
+    """
+
+
 async def _probe_x11(display: str, env: dict) -> Tuple[Optional[bool], str]:
     """**真连一次** X server —— 「会话能不能用」的权威判据。
 
@@ -843,6 +863,9 @@ async def _probe_x11(display: str, env: dict) -> Tuple[Optional[bool], str]:
       False —— 连不上, 说明里带 X server 自己的原话
                (如 "No protocol specified" / "Authorization required")
       None  —— 本机没有探测工具, 判不了(调用方退回静态判断)
+
+    ⚠️ **探测工具自己抛异常时抛 `_ProbeToolCrashed`**(不是返回 False):
+      「工具崩了」跟「连不上」是**两件事**, 混在一起就会把好板子判成不合格。
 
     **按 glmark2 实际的样子去连**: 同样提权、同样透传会话环境 ——
     「前置检查放行、实际却连不上」是最坑人的一种错。
@@ -856,7 +879,7 @@ async def _probe_x11(display: str, env: dict) -> Tuple[Optional[bool], str]:
         try:
             rc, out, err = await run_cmd(cmd, timeout=12)
         except Exception as e:      # 探测失败不该掀翻整个测试项
-            return False, (
+            raise _ProbeToolCrashed(
                 f"{tool} 这个**探测工具自己报错**了 —— 它是**用来判环境的**"
                 f", 判不了**不等于**板子不合格。具体: {e}"
             )
@@ -868,45 +891,12 @@ async def _probe_x11(display: str, env: dict) -> Tuple[Optional[bool], str]:
     return None, "本机没有 xdpyinfo / xset, 探测不了"
 
 
-async def _precheck_x11() -> Tuple[bool, str]:
-    """前置 ② (x11 变体): X11 会话**真能用**。
+def _static_session_judgement(info, detail: str, display: str) -> Tuple[bool, str]:
+    """**连不了实**时的静态判断(cookie 文件 / X server 的 -auth)。
 
-    对应 `glmark2-es2` —— 该二进制 `ldd` 出来链的是 libX11, 不用 Wayland。
-
-    判据是**实连一次**(xdpyinfo), 不是「某个 cookie 文件在不在」——
-    理由见本节开头的注释(2026-10-29 新板第一轮就是这么被误判的)。
-    拿不准的时候, 实连说了算。
+    只在「探测工具用不上」时才走这条路 —— 判据是 cookie 在不在、X server
+    启动时有没有 -auth。
     """
-    display = os.environ.get("DISPLAY", "").strip()
-    if not display:
-        return False, (
-            "DISPLAY 为空 —— 没有 X11 会话, glmark2-es2 拿不到 GL 上下文。"
-            "若这台机器跑的是 Wayland 会话, 应改用 glmark2-es2-wayland"
-            "(在 config.yaml 设 gpu.variant: wayland)"
-        )
-
-    disp_no = display.split(":", 1)[1].split(".", 1)[0] if ":" in display else "0"
-    sock = f"/tmp/.X11-unix/X{disp_no}"
-    detail = f"X11 会话在: DISPLAY={display}"
-    if os.path.exists(sock):
-        detail += f" (socket {sock})"
-
-    info = _discover_xauth(display=display)
-    env = _build_session_env(info)
-    probed, why = await _probe_x11(display, env)
-    if probed is True:
-        tail = (f", XAUTHORITY={info.path}({info.source})" if info.path
-                else ", 未开访问控制, 不需要 cookie")
-        return True, detail + f", {why}" + tail
-    if probed is False:
-        hint = ""
-        if info.path:
-            hint = f"(用的 cookie: {info.path} —— {info.source})"
-        elif info.tried:
-            hint = "(试过的路径都不存在: " + ", ".join(info.tried) + ")"
-        return False, f"{detail}, 但**实连失败**: {why} {hint}".strip()
-
-    # 本机没有探测工具 ⇒ 退回静态判断
     if info.path:
         return True, detail + f", XAUTHORITY={info.path}({info.source})"
     # ⚠️ 顺序要紧: X server 自己**没带 -auth** ⇒ 它压根没开访问控制 ⇒ 不需要
@@ -931,7 +921,71 @@ async def _precheck_x11() -> Tuple[bool, str]:
     return True, detail + ", ⚠ 找不到 X 认证文件(X server 若开访问控制会认证失败)"
 
 
-async def _precheck_session(variant: str) -> Tuple[bool, str]:
+async def _precheck_x11() -> Tuple[Optional[bool], str]:
+    """前置 ② (x11 变体): X11 会话**真能用**。
+
+    对应 `glmark2-es2` —— 该二进制 `ldd` 出来链的是 libX11, 不用 Wayland。
+
+    判据是**实连一次**(xdpyinfo), 不是「某个 cookie 文件在不在」——
+    理由见本节开头的注释(2026-10-29 新板第一轮就是这么被误判的)。
+    拿不准的时候, 实连说了算。
+
+    返回 True/False/**None**:
+      True  —— 会话可用
+      False —— 会话确实不可用(实连失败 / 静态判据说不行)
+      None  —— **判不了**(探测工具自己崩了, 而静态判据也说不准)
+               ⇒ 调用方要把它归到「这一项没测成」(skipped), **不许**判 failed
+    """
+    display = os.environ.get("DISPLAY", "").strip()
+    if not display:
+        return False, (
+            "DISPLAY 为空 —— 没有 X11 会话, glmark2-es2 拿不到 GL 上下文。"
+            "若这台机器跑的是 Wayland 会话, 应改用 glmark2-es2-wayland"
+            "(在 config.yaml 设 gpu.variant: wayland)"
+        )
+
+    disp_no = display.split(":", 1)[1].split(".", 1)[0] if ":" in display else "0"
+    sock = f"/tmp/.X11-unix/X{disp_no}"
+    detail = f"X11 会话在: DISPLAY={display}"
+    if os.path.exists(sock):
+        detail += f" (socket {sock})"
+
+    info = _discover_xauth(display=display)
+    env = _build_session_env(info)
+    probe_crashed = False
+    try:
+        probed, why = await _probe_x11(display, env)
+    except _ProbeToolCrashed as e:
+        probed, why = None, str(e)
+        probe_crashed = True
+    if probed is True:
+        tail = (f", XAUTHORITY={info.path}({info.source})" if info.path
+                else ", 未开访问控制, 不需要 cookie")
+        return True, detail + f", {why}" + tail
+    if probed is False:
+        hint = ""
+        if info.path:
+            hint = f"(用的 cookie: {info.path} —— {info.source})"
+        elif info.tried:
+            hint = "(试过的路径都不存在: " + ", ".join(info.tried) + ")"
+        return False, f"{detail}, 但**实连失败**: {why} {hint}".strip()
+
+    # ── 连不了实 ⇒ 退回静态判断 ──
+    static_ok, static_detail = _static_session_judgement(info, detail, display)
+    if probe_crashed:
+        # ⚠️ **2026-11-16 改 (B5)**: 探测工具自己崩了 ⇒ **判不了**。
+        #   · 静态判据说「能用」⇒ 放行(这一步是静态判的, 说明里写清楚);
+        #   · 静态判据也说不准 ⇒ **判不了**(None)⇒ 这一项记 skipped,
+        #     **不许**记 error/failed —— 错的不是板子, 是探测工具。
+        if static_ok:
+            return True, (static_detail + f" —— ⚠ 但探测工具自己崩了({why}), "
+                                        f"这一步是**静态判断**的")
+        return None, (f"{detail}, {why} —— 这一项**判不了**(不是板子不合格): "
+                      f"{static_detail}")
+    return static_ok, static_detail
+
+
+async def _precheck_session(variant: str) -> Tuple[Optional[bool], str]:
     """前置 ②: 所选变体所需的图形会话可用。"""
     if variant == "x11":
         return await _precheck_x11()
@@ -1254,17 +1308,40 @@ class GPUTest(TestCase):
         # ── 前置检查 (§6.3: 缺任一 → error, 不静默降级) ──
         await ctx.on_log("[GPU] 前置检查...")
         failed: List[str] = []
+        unknown: List[str] = []
         for key, label, checker in _build_prechecks(variant):
             ok, detail = await checker()
-            result.metrics[key] = ok
-            await ctx.on_log(f"[GPU]   {'✓' if ok else '✗'} {label}: {detail}")
-            if not ok:
+            # ok 可能是 None = **判不了**(工具自己坏了 / 环境不明确)
+            result.metrics[key] = "unknown" if ok is None else ok
+            mark = "✓" if ok is True else ("?" if ok is None else "✗")
+            await ctx.on_log(f"[GPU]   {mark} {label}: {detail}")
+            if ok is None:
+                unknown.append(f"{label} —— {detail}")
+            elif not ok:
                 failed.append(f"{label} —— {detail}")
         if failed:
             result.status = "error"
             result.error = "GPU 前置条件不满足 (不静默降级, 见 §6.3):\n  - " + "\n  - ".join(failed)
             result.metrics["stderr_tail"] = ""
             await ctx.on_log(f"[GPU] ✗ {result.error}")
+            return result
+        if unknown:
+            # ⚠️ **2026-11-16 改 (B5)**: 「判不了」≠「不合格」。
+            #   探测工具自己崩了 ⇒ 错的不是板子 ⇒ 这一项**没测成**
+            #   ⇒ 记 skipped(整轮变 partial ⇒ 不放行, 但不冤枉好板子)。
+            #   ⚠️ 跟上面那条「前置条件确实不满足」(error) 分开: 前者是
+            #   **环境不满足**(确实测不了), 后者是**判不了**(连是不是满足
+            #   都不知道)。两者都不该判 failed。
+            result.status = "skipped"
+            result.metrics["skipped_reason"] = "precheck_unknown"
+            result.error = (
+                "这一项**没测成** —— 前置条件**判不了**(不是板子不合格):\n  - "
+                + "\n  - ".join(unknown)
+                + "\n下一步: 修好上面那一条(多半是探测工具自己坏了)之后重测这一项。"
+            )
+            result.metrics["stderr_tail"] = ""
+            await ctx.on_log(f"[GPU] ⏭ {result.error}")
+            await ctx.on_progress(100, "前置条件判不了, 未执行")
             return result
 
         result.metrics["rounds"] = rounds

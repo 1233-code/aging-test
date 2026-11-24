@@ -1,5 +1,6 @@
 /*
- * U 盘版应用的一键启动器 —— 产线工人双击它, 就把同目录下的 start.sh 跑起来。
+ * U 盘版应用的一键启动器 —— 产线工人双击它(文件名: 「双击打开老化测试」),
+ *   就把同目录下的 start.sh 跑起来。
  *
  * 为什么必须是「原生二进制」而不是 start.sh 本身:
  *   文件管理器(Nautilus)对**可执行的文本文件**默认是「显示」而不是「运行」
@@ -16,7 +17,10 @@
  * 服务已在跑就只重开浏览器)。
  *
  * 编译(板子上, aarch64):
- *   gcc -O2 -o 启动老化测试 scripts/usb_launcher.c
+ *   gcc -O2 -o 双击打开老化测试 scripts/usb_launcher.c
+ *
+ * ⚠️ **文件名自己说明自己**(2026-11-16 用户定的): 原来叫「启动老化测试」,
+ *    工人不知道点它会发生什么 ⇒ 改成「双击打开老化测试」。
  */
 #include <errno.h>
 #include <limits.h>
@@ -35,7 +39,7 @@
 static void fail(const char *dir, const char *what)
 {
     char msg[PATH_MAX + 512];
-    snprintf(msg, sizeof(msg), "启动老化测试失败: %s (%s)\n", what,
+    snprintf(msg, sizeof(msg), "老化测试没启动起来: %s (%s)\n", what,
              strerror(errno));
     fprintf(stderr, "%s", msg);
 
@@ -52,11 +56,11 @@ static void fail(const char *dir, const char *what)
     }
     /* 有通知工具就弹一下; 没有就算了(别把启动搞得更脆) */
     int rc = system("command -v notify-send >/dev/null 2>&1 && "
-                    "notify-send '老化测试' '启动失败, 详见 logs/启动失败.txt' "
+                    "notify-send '老化测试' '没启动起来, 详见 logs/启动失败.txt' "
                     ">/dev/null 2>&1");
     if (rc != 0) {
         rc = system("command -v zenity >/dev/null 2>&1 && "
-                    "zenity --error --text='启动老化测试失败, 详见 logs/启动失败.txt' "
+                    "zenity --error --text='老化测试没启动起来, 详见 logs/启动失败.txt' "
                     ">/dev/null 2>&1");
         (void)rc;
     }

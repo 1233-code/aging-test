@@ -35,10 +35,15 @@ PREFIX="/usr/lib/aging-test"
 DATA_DIR="/var/lib/aging-test"
 DEPS_DIR="$PREFIX/deps"
 WHEELS_DIR="$PREFIX/wheels"
-STATE_FILE="$DATA_DIR/.installed-tools"
+# ⚠️⚠️ **清单不许放在 $DATA_DIR 里**(2026-11-16 复查出来的洞):
+#   $DATA_DIR 是**工人用户**的目录 (下面第 1 节会 chown 给工人) ⇒ 工人
+#   能改、能换、能伪造这份清单; 而 postrm 是**拿 root 权限**读它、按它
+#   `rm` 系统文件的 ⇒ 等于「工人写一行, root 替他删 /usr/bin 下的东西」。
+#   ⇒ 清单放在**代码根**(/usr/lib/aging-test, root:root 0755)—— 工人动不了。
+STATE_FILE="$PREFIX/.installed-tools"
 #: 我们自己铺出去的文件清单 —— purge 时按图索骥收回 (postrm 会逐个问过
 #: dpkg 归属才删, 已被人 apt 正式装的绝不碰)
-FILES_FILE="$DATA_DIR/.installed-tools.files"
+FILES_FILE="$PREFIX/.installed-tools.files"
 
 log()  { echo "[aging-test] $*"; }
 warn() { echo "[aging-test] ⚠ $*" >&2; }
@@ -78,13 +83,32 @@ log "工人用户 = $OPERATOR (家目录 ${OPHOME:-无})"
 # 代码在 /usr/lib/aging-test (root 所有), 工人在普通用户 —— 数据必须分家,
 # 否则 history.db 根本建不出来 (unable to open database file)。
 #
-# ⚠️ **顺序不能反**: 下面第 3 节要往 $DATA_DIR 里写清单 (.tmp), 目录不先
+# ⚠️ **顺序不能反**: 下面第 3 节要往 $PREFIX 里写清单 (.tmp), 目录不先
 #    建好就是 "No such file or directory" —— 清单写不出来, purge 时就永远
 #    收不干净 (新机首次装机必踩)。
 log "建数据目录 $DATA_DIR"
 install -d -m 0755 "$DATA_DIR" "$DATA_DIR/reports" "$DATA_DIR/reports/pdf" "$DATA_DIR/logs"
 if [ "$OPERATOR" != "root" ]; then
-    chown -R "$OPERATOR":"$OPERATOR" "$DATA_DIR" 2>/dev/null || true
+    # ⚠️ **chown 失败不许静默吞掉** (2026-11-16 复查): 原来 `|| true` 一笔带过
+    #   ⇒ 数据目录还是 root 拥有 ⇒ **工人存不进历史记录**(history.db 建不出来)
+    #   ⇒ 界面上看着「跑得好好的」, 回头查历史却是空的, 没人知道为什么。
+    if ! chown -R "$OPERATOR":"$OPERATOR" "$DATA_DIR" 2>/tmp/aging-chown.err; then
+        warn "⚠️  $DATA_DIR 没能改成 $OPERATOR 所有 —— **工人可能存不进历史记录**"
+        warn "    (history.db / 报告 PDF 都写在 $DATA_DIR 下)"
+        warn "    原因: $(cat /tmp/aging-chown.err 2>/dev/null | head -1)"
+        warn "    ⇒ 装机完请手工修: chown -R $OPERATOR:$OPERATOR $DATA_DIR"
+    fi
+fi
+# ⚠️ **清单的目录必须是 root 拥有、工人动不了的** —— 见上面 FILES_FILE 的说明。
+#    (dpkg 解包时已经把 /usr/lib/aging-test 建出来了, 这里再 ensure 一次,
+#     万一将来改成「先跑 postinst 再解包」也不至于写不进去。)
+install -d -m 0755 "$PREFIX" 2>/dev/null || true
+# ⚠️ 代码目录必须是 root:root —— 工人改得动代码, 就能改掉测试结论。
+#    失败要**说出来**(原来 `|| true` 静默吞掉)。
+if ! chown root:root "$PREFIX" 2>/tmp/aging-chown.err; then
+    warn "⚠️  $PREFIX 没能设成 root:root —— **工人改得动代码目录**(不理想)"
+    warn "    原因: $(cat /tmp/aging-chown.err 2>/dev/null | head -1)"
+    warn "    ⇒ 装机完请手工修: chown root:root $PREFIX"
 fi
 
 # ═══════════════ 3. 装系统工具 (离线, 补缺不降级) ═══════════════
@@ -248,6 +272,31 @@ if [ -d "$DEPS_DIR" ]; then
     done
     mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
     mv -f "$FILES_FILE.tmp" "$FILES_FILE" 2>/dev/null || true
+    # ⚠️ **权限必须显式定死**(2026-11-16): 清单是 postrm 「按图索骥删系统
+    #   文件」的依据 ⇒ postrm 会验「组/其他人不可写」⇒ 这里若跟着 umask
+    #   落成 664(组可写), purge 时它会**拒认**这份清单 ⇒ 工具文件收不干净。
+    #   ⇒ root:root 0644, 不看 umask。
+    # ⚠️ **失败要说出来**(2026-11-16 复查): 原来是 `|| true` 静默吞掉 ⇒
+    #   purge 时 postrm 拒认这份清单, 但**没人知道为什么**(只表现为
+    #   「卸载完还有一堆残留」)。现在至少说清楚。
+    if [ -f "$FILES_FILE" ]; then
+        if ! chown root:root "$FILES_FILE" 2>/tmp/aging-chown.err \
+           || ! chmod 0644 "$FILES_FILE" 2>/tmp/aging-chown.err; then
+            warn "⚠️  清单 $FILES_FILE 的属主/权限没设成 root:root 0644"
+            warn "    后果: 卸载(purge)时 postrm 会**拒认**这份清单 ⇒ 工具文件收不干净"
+            warn "    原因: $(cat /tmp/aging-chown.err 2>/dev/null | head -1)"
+            warn "    ⇒ 请手工修: chown root:root $FILES_FILE && chmod 0644 $FILES_FILE"
+        fi
+    fi
+    if [ -f "$STATE_FILE" ]; then
+        if ! chown root:root "$STATE_FILE" 2>/tmp/aging-chown.err \
+           || ! chmod 0644 "$STATE_FILE" 2>/tmp/aging-chown.err; then
+            warn "⚠️  状态表 $STATE_FILE 的属主/权限没设成 root:root 0644"
+            warn "    后果: 卸载(purge)时 postrm 会**拒认** ⇒ 工具文件收不干净"
+            warn "    原因: $(cat /tmp/aging-chown.err 2>/dev/null | head -1)"
+            warn "    ⇒ 请手工修: chown root:root $STATE_FILE && chmod 0644 $STATE_FILE"
+        fi
+    fi
 
     # ── busybox 的 applet 链接: .deb 里没有, 是它**自己 postinst** 建的 ──
     #
@@ -323,7 +372,14 @@ if [ -f /usr/share/applications/aging-test.desktop ]; then
     if [ -n "$OPHOME" ] && [ -d "$OPHOME/Desktop" ]; then
         install -m 0755 /usr/share/applications/aging-test.desktop "$OPHOME/Desktop/aging-test.desktop"
         if [ "$OPERATOR" != "root" ]; then
-            chown "$OPERATOR":"$OPERATOR" "$OPHOME/Desktop/aging-test.desktop" 2>/dev/null || true
+            # ⚠️ 失败要**说出来**(2026-11-16 复查): 原来 `|| true` 静默吞掉 ⇒
+            #   图标留在 root 手里 ⇒ 工人看着桌面上的图标, 却未必能双击启动
+            #   (而且永远不知道是属主的问题)。
+            if ! chown "$OPERATOR":"$OPERATOR" "$OPHOME/Desktop/aging-test.desktop" 2>/tmp/aging-chown.err; then
+                warn "⚠️  桌面图标没能改成 $OPERATOR 所有 ⇒ 工人可能点不动它"
+                warn "    原因: $(cat /tmp/aging-chown.err 2>/dev/null | head -1)"
+                warn "    ⇒ 请手工修: chown $OPERATOR:$OPERATOR $OPHOME/Desktop/aging-test.desktop"
+            fi
             # 标记为可信任, 否则 GNOME 会弹「不受信任的应用程序」
             su -s /bin/sh - "$OPERATOR" -c \
                 "gio set '$OPHOME/Desktop/aging-test.desktop' metadata::trusted true" 2>/dev/null || true
@@ -351,6 +407,65 @@ if [ -x "$PREFIX/scripts/check_deps.sh" ]; then
     su -s /bin/sh - "$OPERATOR" -c \
         "AGING_CONFIG=/etc/aging-test/config.yaml bash $PREFIX/scripts/check_deps.sh --packages-only" \
         2>&1 | sed 's/^/    /' || warn "包类自检有缺失 —— 见上面输出 (§11.7 缺一拒绝出货)"
+fi
+
+# ═══════ 10. 卸载脚本 (装到**包外面**) ═══════
+#
+# 「测完之后不想在板子上留下这个应用」⇒ 界面上有个「删除应用」按钮
+# (2026-11-13 用户要的; **只有 deb 版有**, U 盘版没有 —— U 盘版的
+# 「应用」就是那根盘, 删不得)。
+#
+# ⚠️ **为什么装到 /usr/local/sbin 而不是留在包里**:
+#   卸载流程里有一步是 `dpkg --purge aging-test` ⇒ **包里的一切都会被
+#   删掉**(包括这个脚本自己)⇒ 后半程(收尾 .venv / 删数据目录里的非报告
+#   部分 / 删自己 / 写小结)就没人做了。
+#   ⇒ 它必须住在**包外面**, 才能活到最后。
+#
+# ⚠️ **提权那条 sudoers 规则不在这里写** —— 本包**不自动发提权**
+#   (产线原有的 sudoers 白名单是厂里配的, 见上面第 8 节)。
+#   那个按钮要删 root 拥有的东西 ⇒ 需要厂里在白名单里放行**这一条精确
+#   路径**; 没放行时, 界面会**把要加的那一行原样打出来**(见
+#   server/cleanup.py 的检查那一步), 不会闷头删、也不会假装成功。
+if [ -f "$PREFIX/scripts/uninstall.sh" ]; then
+    UNINSTALL_PATH="/usr/local/sbin/aging-test-uninstall"
+    install -m 0755 "$PREFIX/scripts/uninstall.sh" "$UNINSTALL_PATH"
+    chown root:root "$UNINSTALL_PATH"
+    log "装卸载脚本 $UNINSTALL_PATH"
+    if [ "$OPERATOR" != "root" ] && id "$OPERATOR" >/dev/null 2>&1; then
+        log "「删除应用」按钮要提权 —— 请在 sudoers 里放行这一条:"
+        log "  echo '$OPERATOR ALL=(root) NOPASSWD: $UNINSTALL_PATH, $UNINSTALL_PATH --yes' \\"
+        log "    > /etc/sudoers.d/aging-test-uninstall && chmod 0440 /etc/sudoers.d/aging-test-uninstall"
+        log "  (没放行的话, 按钮会把这一行原样打出来 —— 不会闷头删)"
+    fi
+else
+    warn "包里没有 scripts/uninstall.sh ⇒ 界面上「删除应用」按钮点了没反应"
+fi
+
+# ═════ 11. 校时钟的 helper (装到**包外面**) ═════
+#
+# 2026-11-18: 「测试中途连上网络同步时间, 记录的时间就乱了」——
+#   根因: GNU `timeout` 走的是 **CLOCK_REALTIME**(墙钟)⇒ 墙钟往前拨,
+#   timeout 就提前到点 ⇒ 那一项只跑了几秒就被掐断, 却算「通过」
+#   ⇒ **静默的假通过**。
+# ⇒ 服务自己的时间线(锚点 + 单调钟)能救「记录的时间」, 但**救不了 timeout**
+#   ⇒ 系统时钟本身得准 ⇒ 需要一条**受限的**提权: 只准跑这一个脚本。
+#
+# ⚠️ **sudoers 那条规则不由本包自动发**(同上面第 10 节): 发提权是厂里的事。
+#   没放行时, 这一步只是「没校成」—— 什么都不改, 也不影响任何结论
+#   (轮内的时间线照样兜着)。
+if [ -f "$PREFIX/scripts/clock_sync.sh" ]; then
+    CLOCK_PATH="/usr/local/sbin/aging-test-clock-sync"
+    install -m 0755 "$PREFIX/scripts/clock_sync.sh" "$CLOCK_PATH"
+    chown root:root "$CLOCK_PATH"
+    log "装校时钟脚本 $CLOCK_PATH"
+    if [ "$OPERATOR" != "root" ] && id "$OPERATOR" >/dev/null 2>&1; then
+        log "「校系统时钟」要提权 —— 请在 sudoers 里放行这一条:"
+        log "  echo '$OPERATOR ALL=(root) NOPASSWD: $CLOCK_PATH' \\"
+        log "    > /etc/sudoers.d/aging-test-clock-sync && chmod 0440 /etc/sudoers.d/aging-test-clock-sync"
+        log "  (没放行的话, 时间照样按板子自己的时钟算 —— 只是系统时钟不会被拨准)"
+    fi
+else
+    warn "包里没有 scripts/clock_sync.sh ⇒ 系统时钟不会被校正(轮内时间线照样兜着)"
 fi
 
 log "装好了 ✓  点桌面「工厂老化测试」图标启动"

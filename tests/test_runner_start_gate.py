@@ -34,6 +34,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from server import runner as R                     # noqa: E402
+from server.boot_evidence import current_boot_id as _current_boot_id  # noqa: E402
+_BOOT_ID = _current_boot_id()
 
 FAILS = []
 PASSES = 0
@@ -84,13 +86,31 @@ class FakeDb:
             "id": rid, "mini_of": None, "sn": "TEST-SN",
             "operator": "工人", "batch": "B1",
             "config": {"tests": {"cpu": {"enabled": True, "duration_sec": 1}},
-                       "project_root": "/tmp"},
+                       "project_root": "/tmp",
+                       # ⚠️ **开机 ID**(2026-11-23): 每一轮开跑时 runner 会把
+                       #   自己的开机 ID 记进 config ⇒ 补测闸门才有得比。
+                       #   假库在这儿也得**照样记上** —— 少了它, 闸门会按
+                       #   「老记录(判不出重启过)」⇒ **拦住**(fail-closed)
+                       #   ⇒ 这个测试(测的是「占位不能不放」, 跟补测闸门
+                       #   无关)就被误伤了。
+                       "boot_id": _BOOT_ID},
         }
 
     @staticmethod
     async def get_result_attempts(rid):
         await FakeDb._nap()
         return {}
+
+    @staticmethod
+    async def latest_root_run_id():
+        """库里**最近**跑的那一轮是谁(补测那道闸要问「这是不是当轮」)。
+
+        ⚠️ **2026-11-24 第七轮复核后**: 闸门查不到「当轮」⇒ **fail-closed**
+           (拦住补测)⇒ 假库不答 ⇒ 这个测试(测的是「占位不能不放」, 跟补测
+           闸门无关)会被**误伤** ⇒ 假库得**照实答**: 这里父轮就是 5。
+        """
+        await FakeDb._nap()
+        return 5
 
     @staticmethod
     async def upsert_result(*a, **k): pass

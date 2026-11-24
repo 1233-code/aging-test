@@ -241,6 +241,18 @@ for (const mut of MUTATIONS) {
         bad++;
         continue;
     }
+    /* ⚠️ **锚点必须唯一** —— JS 的 `String.replace` **只换第一处**
+     *   ⇒ 锚点不唯一的话, 这个变异只改了一处 ⇒ **证据不成立**
+     *   (2026-11-09 吃过这个亏; 2026-11-20 第四轮复查发现这个脚本
+     *   **不自检** ⇒ 补上 —— 静态扫描查不到 JS 里的变量锚点,
+     *   这里就是唯一的把关)。 */
+    const nHits = orig.split(mut.from).length - 1;
+    if (nHits !== 1) {
+        console.log(`\n✗ ${mut.name}\n   → 锚点在源文件里出现 ${nHits} 次, 不唯一 —— `
+            + `这个变异脚本自己写错了(JS 的 replace 只换第一处)`);
+        bad++;
+        continue;
+    }
     fs.writeFileSync(p, orig.replace(mut.from, mut.to));
     let code = 0, out = '';
     /* 带 alert 标记的变异: 日志区那套断言盯不到横幅, 两个测试都跑,
@@ -260,7 +272,14 @@ for (const mut of MUTATIONS) {
         }
     }
     const fails = (out.match(/✗/g) || []).length;
-    if (code !== 0) {
+    if (code !== 0 && fails === 0) {
+        /* ⚠️ **红了但一个 ✗ 都没有** ⇒ 那是**崩了**(基线本来就红),
+         *    不是被断言咬住的 ⇒ 不算数(2026-11-16 补: 别的脚本早就有
+         *    这道守卫, 这两个漏了 ⇒ 基线一崩, 证据就是空的)。 */
+        console.log(`\n✗ ${mut.name}\n   → 红了, 但一个 ✗ 都没有 (exit=${code}) —— `
+            + `这是**崩了**, 不是被断言咬住的, 不算数:\n${out.slice(-800)}`);
+        bad++;
+    } else if (code !== 0) {
         console.log(`\n✓ ${mut.name}\n   → 测试变红 (exit=${code}, ${fails} 项失败) —— 咬得动`);
     } else {
         console.log(`\n✗ ${mut.name}\n   → 测试还是绿的! 这个变异没被守住`);

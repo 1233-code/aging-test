@@ -23,10 +23,27 @@
 import asyncio
 import os
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import server.db as db  # noqa: E402
 from server import runner as R
+from server.boot_evidence import current_boot_id as _current_boot_id  # noqa: E402
+_BOOT_ID = _current_boot_id()
+
+# ── 临时库(不碰生产) ─────────────────────────────────────────────────
+# ⚠️ **2026-11-24 第七轮复核补的**: ① 这一节打的是 `/api/test/start`
+#   ⇒ 那条路上有 §7.7「板子重启过 ⇒ 必须全测」那道闸 ⇒ 闸门**要读历史库**。
+#   不把库指到临时目录 ⇒ 它读的是**这台机器上那本库**(产线在用的那份!)
+#   ⇒ ① 测试结果取决于机器上碰巧存着什么记录(刚才就红了: 那本库里最后
+#     一轮是**老记录** ⇒ 闸门 fail-closed ⇒ 开跑被拦 ⇒ 跟「姓名优先级」
+#     一点关系都没有); ② 违背「回归不许碰产线资源」。
+#   ⇒ 这里把库指到临时目录 + 建一份**空** schema ⇒ 闸门看到「库里没有
+#     上一轮」⇒ 放行(那道闸自己有专门的测试: tests/test_retest_gate.py)。
+_TMP_DIR = tempfile.mkdtemp(prefix="aging-tester-name-")
+db.DB_PATH = Path(_TMP_DIR) / "history.db"
 
 # ══════════════════════════════════════════════════════════════
 # 假实现: 全局 yaml 里的 report.operator 固定是「配置里的人」
@@ -70,7 +87,11 @@ class FakeDb:
         # start_mini() 要拿父轮: 配置 / SN / 测试人员都从这儿来。
         return {
             "id": rid,
-            "config": {"tests": {"cpu": {"enabled": True}}, "project_root": ""},
+            # ⚠️ **开机 ID**(2026-11-23): 父轮得像真跑过那样带上开机 ID
+            #   ⇒ 补测闸门才认得出「板子没重启过」⇒ 不会把它当成
+            #   「老记录」而拦住(fail-closed)。见 server/retest_gate.py。
+            "config": {"tests": {"cpu": {"enabled": True}}, "project_root": "",
+                       "boot_id": _BOOT_ID},
             "sn": "SN-PARENT",
             "operator": PARENT_OPERATOR,
             "batch": "B-1",
@@ -78,6 +99,16 @@ class FakeDb:
 
     @staticmethod
     async def upsert_result(*a, **k): pass
+
+    @staticmethod
+    async def latest_root_run_id():
+        """库里**最近**跑的那一轮是谁(补测那道闸要问「这是不是当轮」)。
+
+        ⚠️ **2026-11-24 第七轮复核后**: 查不到「当轮」⇒ 闸门
+           **fail-closed**(拦住补测)⇒ 假库不答 ⇒ 这个测试会被**误伤**
+           ⇒ 假库得照实答: 这里父轮就是 1。
+        """
+        return 1
 
     @staticmethod
     async def finish_run(*a, **k): pass
@@ -104,8 +135,33 @@ def check(cond, msg):
     return bool(cond)
 
 
+def local_request(path="/api/test/start"):
+    """造一个**本机来源**的 Request。
+
+    ⚠️ 2026-11-16: `/api/test/start` 现在带 `request: Request`(接口收口:
+    按来源限本机)⇒ 直接调端点函数时得自己造一个, 否则报
+    「test_start() missing 1 required positional argument: 'request'」。
+    本机来源在任何 service: 开关配置下都放行 ⇒ 用例不会因配置而飘。
+    """
+    from starlette.requests import Request
+    scope = {
+        "type": "http", "http_version": "1.1", "method": "POST",
+        "path": path, "raw_path": path.encode(), "query_string": b"",
+        "root_path": "", "scheme": "http",
+        "server": ("127.0.0.1", 8000),
+        "client": ("127.0.0.1", 51234),
+        "headers": [],
+    }
+    return Request(scope)
+
+
 async def main():
     ok = True
+
+    # ⚠️ 建一份**空** schema —— 闸门要问「库里最近跑的那一轮是谁」,
+    #   表都没有 ⇒ 查询炸 ⇒ 闸门按「读库失败」放行(能过, 但那是**读炸了**
+    #   才过的, 不是「查过了没问题」)⇒ 把表建好, 让它真的答「没有」。
+    await db.init()
 
     # ── ① 后端合并: 手填的 tester_name 进到本轮 config ──────────
     print("【1】POST /api/test/start: 手填的 tester_name 要进到本轮 config")
@@ -123,7 +179,8 @@ async def main():
                                          "tests": {}})
 
     await M.test_start(M.StartRequest(tests={}, order=None,
-                                      tester_name="  手填的人  "))
+                                      tester_name="  手填的人  "),
+                       local_request())
     rep = captured["config"].get("report") or {}
     print(f"    config['report'] = {rep}")
     ok &= check(rep.get("operator") == "手填的人",
@@ -230,7 +287,8 @@ async def main():
     print("\n【9】空名字不拦停: 照样能起跑")
     captured.clear()
     res = await M.test_start(M.StartRequest(tests={}, order=None,
-                                            tester_name="   "))
+                                            tester_name="   "),
+                             local_request())
     rep = captured["config"].get("report") or {}
     print(f"    tester_name='   ' → config['report'] = {rep}")
     ok &= check(res.get("ok") is True, "空名字照样起跑, 没被拦下")

@@ -371,10 +371,27 @@ class EMMCTest(TestCase):
         elif life_err:
             # 读不到 → 判 error(§6.11)。我们根本没能力判这块介质的寿命,
             # 拿「读不到」当「好」是**静默的通过** —— 比失败更糟。
-            result.status = "error"
-            result.error = f"eMMC 寿命检查失败: {life_err}"
-            await ctx.on_log(f"[eMMC] ❌ {result.error}")
-            return result
+            #
+            # ⚠️ **2026-11-16 改 (B6)**: 但**不许盖掉已经测出来的真缺陷** ——
+            #   前面 fio 已经查出「读速度低于阈值」(那才是这块板子要返修的
+            #   原因)时, 这一句「寿命读不到」把它换成 error ⇒ 工人看到的结论
+            #   从「不合格(读速不足)」变成「工具出错」⇒ **好板子被送去修
+            #   软件**。⇒ 真缺陷优先: 判 failed, 寿命读不到只作补充说明。
+            result.metrics["life_check_error"] = str(life_err)[:200]
+            if not all_passed:
+                # 已经测出真缺陷了(读速度低于阈值)⇒ **别把它换成 error**
+                result.status = "failed"
+                result.error = (
+                    ((result.error + " / ") if result.error else "")
+                    + f"另外, eMMC 寿命检查失败: {life_err}"
+                    f"(寿命这一项**没测成**, 但上面那条才是本次不合格的原因)"
+                )
+                await ctx.on_log(f"[eMMC] ❌ {result.error}")
+            else:
+                result.status = "error"
+                result.error = f"eMMC 寿命检查失败: {life_err}"
+                await ctx.on_log(f"[eMMC] ❌ {result.error}")
+                return result
         else:
             # 节点自己说「未知」(0xFF) —— 不是错误, 但也判不了。
             # 放行(不能因为板子没报数就判它坏), 但把「判不了」明写进指标,

@@ -63,6 +63,60 @@ def mutation_scripts():
     return out
 
 
+def mutation_scripts_js():
+    """JS 侧的变异脚本 —— **别忘了它们**(2026-11-16 复查补上)。
+
+    病根: 这一份看护原来只扫 `.py` ⇒ JS 的 11 个变异脚本**从来没被看过**
+    ⇒ 「副本少拷了测试要用的文件」「数 ✗ 的没有『崩了不算数』守卫」
+    这两类毛病在 JS 侧可以随便犯。
+    """
+    out = []
+    for fn in sorted(os.listdir(TESTS)):
+        if fn.startswith("_mutate_") and fn.endswith(".js"):
+            out.append(os.path.join(TESTS, fn))
+    return out
+
+
+def js_test_static_files(test_path):
+    """这个 JS 测试要从 static/ 里读哪些文件。
+
+    看两处: ① 测试自己 `path.join(STATIC_DIR, 'xxx')` 点名的;
+            ② 脚手架/测试的默认(app.js / index.html / style.css)。
+    ⇒ **只有当变异脚本把那个环境变量指向副本时**, 副本里才必须有它 ——
+       否则测试读的是仓库里那份(static/ 才是产线在跑的那份, 不许动)。
+    """
+    with open(test_path, encoding="utf-8") as f:
+        src = f.read()
+    need = set()
+    for m in re.finditer(r"STATIC_DIR\s*,\s*['\"]([^'\"]+)['\"]", src):
+        need.add(m.group(1))
+    return sorted(need)
+
+
+def js_required_copies(mut_src, test_src):
+    """这个变异脚本的副本里**必须**有哪些 static/ 文件。
+
+    判据: 脚本把哪个环境变量指向了副本, 测试就会从副本里读什么。
+      · AGING_STATIC_DIR 指向副本 ⇒ 测试默认的 AGING_APP_JS = 副本/app.js,
+        index.html 也从副本读 ⇒ app.js + index.html 都得在;
+      · 只把 AGING_INDEX_HTML 指向副本 ⇒ 只要 index.html;
+      · 只把 AGING_APP_JS 指向副本 ⇒ 只要 app.js。
+    """
+    need = set()
+    redirs_static = "AGING_STATIC_DIR" in mut_src
+    if redirs_static:
+        need |= {"app.js", "index.html"}
+    if "AGING_INDEX_HTML" in mut_src and not redirs_static:
+        need.add("index.html")
+    if "AGING_APP_JS" in mut_src and not redirs_static:
+        need.add("app.js")
+    # 测试自己点名要读的(它从 STATIC_DIR 读的那些)
+    for m in re.finditer(r"STATIC_DIR\s*,\s*['\"]([^'\"]+)['\"]", test_src):
+        if redirs_static:
+            need.add(m.group(1))
+    return sorted(need)
+
+
 def copied_test_files(src):
     """脚本源码里提到的测试文件名(它复制到副本里的那些)。"""
     return sorted(set(re.findall(r"test_[A-Za-z0-9_]+\.py", src)))
@@ -149,6 +203,41 @@ def main():
                 check("config.yaml" in src,
                       "%s: 副本带了 config.yaml(测试 %s 要读它)" % (name, tf),
                       "少了 ⇒ 基线读文件时就崩 ⇒ 判据被无关崩溃满足")
+
+    section("【3】JS 侧的变异脚本: 副本要带的文件 + 「崩了不算数」守卫")
+    js_scripts = mutation_scripts_js()
+    check(len(js_scripts) > 0,
+          "找得到 JS 变异脚本 (%d 个)" % len(js_scripts))
+    for p in js_scripts:
+        name = os.path.basename(p)
+        with open(p, encoding="utf-8") as f:
+            src = f.read()
+
+        # ① 数 ✗ 的必须带守卫 —— 少了它, 「崩了」会被当成「咬住了」
+        counts_fails = "✗" in src and ("match(/✗" in src or "match(/✗" in src
+                                       or "fails" in src)
+        has_guard = ("fails === 0" in src) or ("崩了" in src)
+        if counts_fails:
+            check(has_guard,
+                  "%s: 数 ✗ 的脚本带「崩了不算数」守卫" % name,
+                  "少了这道守卫 ⇒ 基线一崩, 证据就空了")
+        else:
+            check(True, "%s: 不数 ✗ 的脚本(另说)" % name)
+
+        # ② 副本里要带的 static/ 文件
+        copies_whole_dir = ("readdirSync(SRC)" in src
+                            or "readdirSync(src" in src)
+        for tf in sorted(set(re.findall(r"test_[A-Za-z0-9_]+\.js", src))):
+            tp = os.path.join(TESTS, tf)
+            if not os.path.exists(tp):
+                continue
+            with open(tp, encoding="utf-8") as f:
+                test_src = f.read()
+            for fn in js_required_copies(src, test_src):
+                check(copies_whole_dir or ("'%s'" % fn) in src
+                      or ('"%s"' % fn) in src,
+                      "%s: 副本带了 static/%s(测试 %s 要读它)" % (name, fn, tf),
+                      "少了 ⇒ 基线一启动就找不到文件 ⇒ 判据被无关崩溃满足")
 
     print("\n" + "─" * 60)
     if FAILS:

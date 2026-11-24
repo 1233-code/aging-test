@@ -42,6 +42,10 @@ NEEDED = [
     SCRIPT_REL,
     "scripts/usb_wrapper.sh.tpl",   # ANCHORS 里有它的三条
     "start.sh",                     # ANCHORS 里有它的五条
+    # ⚠️ **手册也得带**(2026-11-18 补) —— 测试有一节是「手册里那份『不上盘』
+    #   的名单跟脚本那份**完全一致**」⇒ 缺手册 ⇒ 那一节直接判红 ⇒ **每一条
+    #   变异都会「被抓住」, 但抓的是「文件不在」, 不是抓的改坏** ⇒ 证据是假的。
+    "docs/U盘版部署作业手册.md",
 ]
 
 # 每个变异: (目标文件, 锚点原文, 改坏成什么, 说明)。
@@ -87,6 +91,14 @@ MUTATIONS = [
         'copy_tree_except "$PROJECT_ROOT/scripts" "$OUT_DIR/scripts" \\',
         'copy_tree "$PROJECT_ROOT/scripts" "$OUT_DIR/scripts" \\',
         "scripts/ 那一处**改回整目录拷**(⇒ 排除机制整个失效)",
+    ),
+    (
+        "scripts/build_usb_image.sh",
+        "    uninstall.sh \\\n    calibrate_gpu_benchmarks.py \\\n"
+        "    clock_sync.sh",
+        "    uninstall.sh \\\n    calibrate_gpu_benchmarks.py",
+        "排除清单里**少了 clock_sync.sh**(⇒ 盘上躺着一份「能改系统时钟」的 "
+        "root 脚本, 而服务只认绝对路径, 这一份永远用不上)",
     ),
 ]
 

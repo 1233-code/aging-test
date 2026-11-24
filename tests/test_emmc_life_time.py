@@ -11,6 +11,9 @@
     两条通道取**最差**的 (一条磨穿了就是磨穿了)
     已用寿命 **> 80%** → 判 failed (老化风险, 送修)
     节点读不到      → 判 error (不能把「读不到」当「好」)
+                       ⚠️ **但不许盖掉已经测出来的真缺陷** (2026-11-16 B6):
+                          读速不达标 + 寿命读不到 ⇒ 仍判 failed, 寿命读不到
+                          只作补充说明(否则好板子被送去「修软件」)
     节点说「未知」   → 放行, 但指标里明写「未知」, 不让它悄悄变成「好」
 
 叫法统一成「**已用寿命百分比**」(life_used_pct) —— 节点给的就是已用百分比,
@@ -164,6 +167,37 @@ async def case_slow_read_still_fails():
           "原因写的是读速度 (寿命没问题)", r.error)
 
 
+async def case_slow_read_and_life_unreadable():
+    """B6 (2026-11-16): 「寿命读不到」**不许盖掉**已经测出来的真缺陷。
+
+    病根: 寿命节点读不到那条路无条件 `status = "error"` ⇒ 它把前面 fio 已经
+    查出来的「读速度低于阈值」(那才是这块板子要返修的原因)换成了「工具出错」
+    ⇒ 工人看到的结论从「不合格」变成「读不到寿命」⇒ **好板子被送去修软件**。
+    ⇒ 修法: 真缺陷优先(判 failed), 寿命读不到只作**补充说明**。
+    """
+    print("\n【8】读速度不达标 + 寿命节点读不到 ⇒ **判 failed**, 不许变成 error")
+    E.sudo_hint_if_unavailable = lambda result, label: True
+
+    async def slow_fio(test_file, size_mb, ctx, duration, on_metric=None,
+                       on_progress=None):
+        return {"read_mbps": 10.0, "write_mbps": 150.0}
+
+    E._run_fio_test = slow_fio
+    E._read_life_time = lambda path=E.LIFE_TIME_PATH: (
+        None, None, "寿命节点不存在: /sys/block/mmcblk0/device/life_time")
+    ctx = FakeCtx()
+    r = await E.EMMCTest().run(ctx)
+    check(r.status == "failed",
+          "判 failed —— **不许**被「寿命读不到」换成 error(那会冤枉好板子)",
+          r.status)
+    check("读速度" in (r.error or ""),
+          "原因里首先说的是读速度(真正的缺陷)", r.error)
+    check("寿命" in (r.error or ""),
+          "寿命读不到也说了(但只是补充说明)", r.error)
+    check(r.metrics.get("life_check_error"),
+          "指标里记了寿命检查的错(排障的人要看)", r.metrics.get("life_check_error"))
+
+
 async def main():
     case_parse()
     await case_new_board()
@@ -172,6 +206,7 @@ async def main():
     await case_node_missing()
     await case_unknown()
     await case_slow_read_still_fails()
+    await case_slow_read_and_life_unreadable()
     print("\n" + ("全部通过" if not FAILS else f"有失败项 ({len(FAILS)})"))
     return 0 if not FAILS else 1
 

@@ -3,6 +3,7 @@
 解决 PATH 不含 /sbin 的问题 (普通用户跑 uvicorn 时找不到 ethtool/iw/...).
 """
 import asyncio
+import math
 import os
 import shutil
 import signal
@@ -199,6 +200,30 @@ def fio_runtime_args(duration_sec: float, size_mb: int) -> List[str]:
         f"--size={int(size_mb)}M",
         "--time_based=1",
     ]
+
+
+def timeout_sec(value, default: float = 2.0, *, lo: float = 1.0) -> int:
+    """把一个**超时秒数**整理成「整数秒, 且不小于下限」。
+
+    ⚠️ **为什么不许直接 `int(value)`**(2026-11-16 复查, 老坑复发):
+        `int(0.5)` = **0** ⇒ `ping -W 0` = **永远等下去**(ping 的 -W 0 就是
+        「不超时」)⇒ 那一项会**挂住整轮测试**, 工人看到界面卡死, 只能拔盘。
+        同类还有 `int("abc")` 直接抛 ValueError 把整个测试项炸掉。
+
+    ⇒ 规矩: **超时的下限是 1 秒**, 非法值(不是数字 / 负数 / NaN)回落
+    `default`, 取整用「四舍五入」而不是「截断」(0.5 秒不该变成 0 秒)。
+
+    `lo` 给「工具只认整数秒」的情形用(比如 ping 的 -W); 想要「不小于
+    0.1 秒」这种细粒度就别用这个函数。
+    """
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = float(default)
+    if not math.isfinite(v) or v <= 0:
+        v = float(default)
+    # 四舍五入(不是截断): 0.5 → 1, 而不是 0。
+    return max(int(lo), int(math.floor(v + 0.5)))
 
 
 def fio_timeout_sec(duration_sec: float) -> int:

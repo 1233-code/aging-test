@@ -44,8 +44,8 @@ MUTATIONS = [
     ),
     (
         "start.sh",
-        "*uvicorn*|*server.main*) return 0 ;;",
-        "*nothing-matches-this*) return 0 ;;",
+        '        "$SCRIPT_DIR"*) return 0 ;;',
+        '        "$SCRIPT_DIR"*) return 1 ;;',
         "PORT: 「自己人」的认法认不出来了 ⇒ 自己的旧进程也不清 ⇒ "
         "**自愈路径坏掉**(盘换了/PID 文件丢了就起不来)",
         "start",

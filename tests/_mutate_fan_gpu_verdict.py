@@ -80,8 +80,12 @@ MUTATIONS = [
     (
         "server/tests/gpu.py",
         "    if not rendered and score is None:\n"
+        "        # ⚠️ 2026-11-16 (E/F): 退出码走 `_tools.tool_exit_reason`(唯一口径)\n"
+        "        #   —— 「exit code = -1」对工人是天书, 助手会说清这个码什么意思。\n"
         '        return "error", (',
         "    if not rendered and score is None:\n"
+        "        # ⚠️ 2026-11-16 (E/F): 退出码走 `_tools.tool_exit_reason`(唯一口径)\n"
+        "        #   —— 「exit code = -1」对工人是天书, 助手会说清这个码什么意思。\n"
         '        return "failed", (',
         "GPU: 一个场景都没渲染出来 → 又判回 failed (工具没跑起来 = 板子不合格)",
         GPU_TEST,
@@ -89,12 +93,16 @@ MUTATIONS = [
     (
         "server/tests/gpu.py",
         "    if not rendered and score is None:\n"
+        "        # ⚠️ 2026-11-16 (E/F): 退出码走 `_tools.tool_exit_reason`(唯一口径)\n"
+        "        #   —— 「exit code = -1」对工人是天书, 助手会说清这个码什么意思。\n"
         '        return "error", (\n'
-        '            f"{tag}glmark2 **一个场景都没渲染出来**就退出了 (exit code = {rc}) —— "\n'
+        '            f"{tag}glmark2 **一个场景都没渲染出来**就退出了 —— "\n'
         '            f"**工具/环境没跑起来, 这一项没测成**。\\n"\n'
-        '            f"常见原因: sudo 提权没成功 / 图形会话连不上 / 二进制起不来。\\n"\n'
-        '            f"**不是「板子不合格」** —— 不判 failed(§9.3: 不冤枉被测设备)。\\n"\n'
-        '            f"输出末尾:\\n{out}"\n'
+        '            + tool_exit_reason(\n'
+        '                rc if rc is not None else -1, tool="glmark2-es2",\n'
+        '                stage="GPU 渲染", log_tail=out,\n'
+        '                extra="常见原因: sudo 提权没成功 / 图形会话连不上 / 二进制起不来。\\n"\n'
+        '                      "**不是「板子不合格」** —— 不判 failed(§9.3: 不冤枉被测设备)。")\n'
         "        )\n\n",
         "",
         "GPU: 「一个场景都没渲染出来 → error」那条整个删掉 "

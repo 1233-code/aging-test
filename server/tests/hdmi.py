@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .base import TestCase, TestContext, TestResult, register
-from ._tools import find_tool
+from ._tools import find_tool, tool_exit_reason
 
 # §6.7.3 断开→恢复一轮的两个节奏
 _POLL_SEC = 0.5        # 恢复后轮询 xrandr 的间隔(等桌面重新认屏)
@@ -346,15 +346,19 @@ async def _restore_output(xrandr_bin: str, out_name: str,
         attempts.append(["--output", out_name, "--mode", saved_mode])
     cmd = ""
     last_out = ""
+    last_rc = -1
     for args in attempts:
         cmd = "xrandr " + " ".join(args)
         for _ in range(2):
             rc, out = await _run_xrandr_cmd(xrandr_bin, args)
             last_out = out
+            last_rc = rc
             if rc == 0:
-                return True, cmd, out
+                return True, cmd, out, rc
             await asyncio.sleep(_RESTORE_RETRY_WAIT)
-    return False, cmd, last_out
+    # ⚠️ 2026-11-16: 把**退出码**也带出去 —— 下面那句「没能恢复」得说清
+    #   「xrandr 这次是以什么码退的」(走 `_tools.tool_exit_reason` 那个口径)。
+    return False, cmd, last_out, last_rc
 
 
 async def _replug_round(ctx: TestContext, result: TestResult, active: dict,
@@ -457,13 +461,15 @@ async def _replug_round(ctx: TestContext, result: TestResult, active: dict,
         await ctx.on_progress(85, "🔌 正在恢复输出")
         # 黑屏窗口有多长(从 --off 到 --auto 之间)—— 这是「断了多久」的事实
         result.metrics["replug_off_sec"] = round(time.monotonic() - t_black, 2)
-        ok, cmd, out = await _restore_output(xrandr_bin, out_name, saved_mode)
+        ok, cmd, out, rc = await _restore_output(xrandr_bin, out_name, saved_mode)
         result.metrics["replug_restore_cmd"] = cmd
         if not ok:
+            # ⚠️ 2026-11-16 (E/F): 退出码走 `_tools.tool_exit_reason`(唯一口径)
             await ctx.on_log(
                 f"[HDMI] ❌ 断开→恢复轮: 关屏之后**没能恢复**({cmd}: "
                 f"{(out or '无输出')[:160]}) —— 这块屏可能还是黑的, "
-                f"请**手动**接好显示器 / 重启桌面会话"
+                f"请**手动**接好显示器 / 重启桌面会话\n"
+                + tool_exit_reason(rc, tool=cmd, stage="恢复输出", log_tail=out)
             )
             return "restore_failed"
         restored = True

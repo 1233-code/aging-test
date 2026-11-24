@@ -251,12 +251,24 @@ for (let i = 0; i < MUTATIONS.length; i++) {
     const edits = mut.edits || [{ from: mut.from, to: mut.to }];
     let cur = orig;
     let missing = null;
+    let notUnique = null;
     for (const e of edits) {
         if (!cur.includes(e.from)) {
             missing = e.from;
             break;
         }
+        /* ⚠️ **锚点必须唯一** —— JS 的 `String.replace` **只换第一处**
+         *   ⇒ 锚点不唯一的话, 这个变异只改了一处 ⇒ **证据不成立**
+         *   (2026-11-20 第四轮复查补上: 这个脚本原先**不自检**)。 */
+        const nHits = cur.split(e.from).length - 1;
+        if (nHits !== 1) { notUnique = e.from; break; }
         cur = cur.replace(e.from, e.to);
+    }
+    if (notUnique !== null) {
+        console.log(`\n✗ ${mut.name}\n   → 锚点在源文件里出现多处, 不唯一 —— `
+            + `这个变异脚本自己写错了(JS 的 replace 只换第一处)`);
+        bad++;
+        continue;
     }
     if (missing !== null) {
         console.log(`\n✗ ${mut.name}\n   → 变异点没找到(源文件变了?): ${missing.slice(0, 60)}...`);

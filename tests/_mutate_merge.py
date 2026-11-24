@@ -110,9 +110,9 @@ MUTATIONS = [
     ),
     (
         "server/runner.py",
-        "                parent_fields = {k: v for k, v in common_fields.items()\n"
-        "                                 if k != \"log\"}",
-        "                parent_fields = dict(common_fields)",
+        "            parent_fields = {k: v for k, v in common_fields.items()\n"
+        "                             if k != \"log\"}",
+        "            parent_fields = dict(common_fields)",
         "RUNNER: 父轮的原始日志被**冲掉** (首测失败的原因当场蒸发)",
     ),
     (
@@ -169,9 +169,9 @@ MUTATIONS = [
     ),
     (
         "server/runner.py",
-        "                if (parent_prev_status in CONCLUSION_STATUSES\n"
-        "                        and result.status not in MEASURED_STATUSES):",
-        "                if False:",
+        "            if (parent_prev_status in CONCLUSION_STATUSES\n"
+        "                    and result.status not in MEASURED_STATUSES):",
+        "            if False:",
         "RUNNER: 重测那一轮「没测成」时照样覆盖父轮的结论 "
         "(首测那条 failed 被洗掉 ⇒ 整轮判 passed ⇒ **假通过**)",
     ),
@@ -212,6 +212,17 @@ MUTATIONS = [
         "{% if run.error %}",
         "TEMPLATE: 被重测过的轮次也印「系统级错误」框 "
         "(报告头写「✅ 全部通过」、底下挂着「系统级错误」= 同一页自相矛盾)",
+    ),
+    # ── 2026-11-20(第三轮复查): 合并完的 **summary** 也要切到父轮 ──────
+    (
+        "server/runner.py",
+        '            #   ⇒ 合并完就把 summary 换成合并后的那份。\n'
+        '            self.summary = summary\n',
+        '            #   ⇒ 合并完就把 summary 换成合并后的那份。\n',
+        "RUNNER: 合并完**不把 summary 切到父轮** ⇒ 快照里「逐项结果」是父轮的, "
+        "「summary」还是重测轮自己的 ⇒ 工人一按 F5 / 一重连, 界面那句"
+        "「这一轮未测了 N 项」就变成重测轮那个数 ⇒ **同一个页面上两处数字"
+        "自相矛盾**, 而操作者正是靠它决定传哪一份(D16/D17)",
     ),
 ]
 

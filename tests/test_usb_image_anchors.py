@@ -125,6 +125,21 @@ NOT_ON_STICK = [
     "prepare_for_firmware.sh",
     "find_pi5_label.py",
     "probe_rp_gpio_write.py",   # 开发期探针(跟 deb 版一致)
+    # ⚠️ 2026-11-16 复查: **uninstall.sh 以前漏了** ⇒ 下一根打出来的盘上
+    #   躺着「把应用删干净」的脚本 ⇒ U 盘版(按设计永远不该有删除能力)
+    #   有了删除能力 ⇒ 工人(或误操作)跑一下, 连应用带历史一起没了。
+    "uninstall.sh",
+    # ⚠️ 2026-11-16 复查: **开发期标定脚本也不许上盘** ——
+    #   `calibrate_gpu_benchmarks.py --write` 会**重写**
+    #   `server/tests/gpu_benchmarks.py` 的判定阈值 ⇒ 产线盘上带着它,
+    #   跑一次就能把所有板子的 GPU 判定标准换掉。
+    "calibrate_gpu_benchmarks.py",
+    # ⚠️ 2026-11-18: **clock_sync.sh 不许上盘** —— 它是「按 NTP 把**系统
+    #   时钟**拨准」的 root 脚本, 服务只认绝对路径
+    #   `/usr/local/sbin/aging-test-clock-sync`(设备版 deb 装机时装到包外面)
+    #   ⇒ 盘上这份永远用不上, 却是一份「能改系统时钟」的东西躺在可拔可插的
+    #   介质上 ⇒ 不带。U 盘版仍有「只读问 NTP + 轮内时间线」两道防线。
+    "clock_sync.sh",
 ]
 
 #: 必须上盘的(否则产线上没人能自检)
@@ -207,7 +222,10 @@ def _doc_excluded_list(doc):
     ⚠️ 抠的是**那一块**, 不是「全文里出现过没有」—— 名字出现在别处
        (比如 §7 红线里也提到 install_deps.sh)不等于它在名单里。
     """
-    i = doc.find("下面这九个")
+    # ⚠️ 2026-11-16: **不再认「下面这九个」这种带个数的说法** ——
+    #   名单加一项, 那个「九」就过期了, 而**两份名单同步漏掉** ⇒ 抓不到
+    #   (这正是 `uninstall.sh` 漏掉那次的经过)。⇒ 认**不带数**的那句话。
+    i = doc.find("「打包/部署类」脚本不在里面")
     if i < 0:
         return []
     j = doc.find("```", i)
@@ -292,7 +310,7 @@ def manual_section():
     for needle, why in (
             ("AGING_USB_MODE", "U 盘模式标记"),
             ("UUID", "台账: 盘的身份 = 文件系统 UUID"),
-            ("启动老化测试", "工人入口: 原生启动器")):
+            ("双击打开老化测试", "工人入口: 原生启动器")):
         check(needle in doc, "手册里有: %s" % why)
 
 

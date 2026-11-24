@@ -127,14 +127,20 @@ def run_start(cmd, workdir, port, timeout=120):
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
-def make_listener(path, port, name=None):
+def make_listener(path, port, name=None, cwd=None):
     """起一个占着端口的进程, 返回 (pid, 端口)。
 
     `name` = 塞进 cmdline 的那个词 ⇒ 决定 start.sh 认不认它是「自己人」:
       · name=None ⇒ cmdline 里**既没有 uvicorn 也没有 server.main**
         ⇒ 模拟「别人的进程」(start.sh 不许动它);
       · name="uvicorn" ⇒ cmdline 里带 uvicorn
-        ⇒ 模拟「本服务的旧进程」(start.sh 要清掉它)。
+        ⇒ **还要看 cwd 在不在本项目目录下**(2026-11-16 起收紧的判据):
+          在 ⇒ 本服务的旧进程(start.sh 要清掉它);
+          不在 ⇒ **别人的 uvicorn**(start.sh 绝不许动它 —— 这正是
+          2026-11-11 那次停产事故的形状: 临时目录里那份 start.sh 没带
+          PORT ⇒ 默认 8000 ⇒ 端口上的产线服务被当成「自己人」杀掉)。
+
+    `cwd` = 这个进程的**工作目录** ⇒ 决定「是不是在本项目目录下」。
     """
     body = (
         "#!/usr/bin/env python3\n"
@@ -154,7 +160,7 @@ def make_listener(path, port, name=None):
         argv.append(name)
     argv += ["--port", str(port)]
     proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+                            stderr=subprocess.DEVNULL, cwd=cwd)
     return proc
 
 
@@ -180,9 +186,12 @@ def main():
         proc.wait(timeout=10)
 
     # ── ①-B 自己人占着端口 ⇒ 照样要清(自愈路径不能被改坏) ──
+    #   「自己人」= cmdline 带 uvicorn **且**在本项目目录下(= start.sh
+    #   所在目录)⇒ 这里把它的 cwd 设成那个目录。
+    our_dir = os.path.dirname(os.path.abspath(START_SH))
     port = free_port()
     proc = make_listener(os.path.join(work, "listener_uvicorn.py"), port,
-                         name="uvicorn")
+                         name="uvicorn", cwd=our_dir)
     try:
         if not wait_port_listening(port):
             check(False, "哑进程没能占住端口 %d" % port)
@@ -190,8 +199,37 @@ def main():
         code, out = run_start(["stop"], work, port)
         gone = died(proc, timeout=5)
         check(gone,
-              "**像本服务的旧进程**占着端口 ⇒ 照样清掉(PID 文件丢了也要能起得来)",
+              "**像本服务的旧进程**(在本项目目录下)占着端口 ⇒ 照样清掉"
+              "(PID 文件丢了也要能起得来)",
               "还活着 —— 自愈路径被加固改坏了")
+    finally:
+        try:
+            proc.kill()
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+
+    # ── ①-C cmdline 带 uvicorn 但**不在本项目目录下** ⇒ 不许杀 ──
+    #   ⚠️ **这就是 2026-11-11 13:56 那次停产事故的形状**:
+    #   临时目录里那份 start.sh 没带 PORT ⇒ 默认端口 8000 ⇒ 端口上
+    #   那个进程(cmdline 带 uvicorn)被当成「本服务的旧进程」⇒ SIGTERM
+    #   ⇒ 产线当场断服务, 而日志里查不到凶手(凶手就是回归自己)。
+    #   ⇒ 2026-11-16 起 start.sh 的判据收紧成「cmdline 或 cwd 指着本项目
+    #     目录」⇒ 别人的 uvicorn 一律不碰。
+    port = free_port()
+    proc = make_listener(os.path.join(work, "listener_uvicorn_other.py"),
+                         port, name="uvicorn", cwd=work)
+    try:
+        if not wait_port_listening(port):
+            check(False, "哑进程没能占住端口 %d" % port)
+            return finish()
+        code, out = run_start(["stop"], work, port)
+        check(not died(proc, timeout=2),
+              "**cmdline 带 uvicorn 但不在本项目目录下** ⇒ 不许杀"
+              "(PID %d 还活着)" % proc.pid,
+              "被杀了 —— 这正是 2026-11-11 停产事故的形状")
+        check("不是本服务" in out or "不动它" in out,
+              "而且**如实报了出来**", out[-400:])
     finally:
         try:
             proc.kill()
@@ -202,14 +240,43 @@ def main():
     section("② 静态: 套件里跑 start.sh 的地方必须显式指定端口")
     # ⚠️ 只认**把 start.sh 当命令跑**的写法(`bash start.sh …`)——
     #   只是**读它的文本**(查锚点/查版式)不算。
-    RUN_RE = re.compile(r"""bash["']?\s*,\s*["'][^"']*start\.sh""")
+    # ⚠️ **2026-11-16 把这条扫描加宽了**: 原来只认「数组里字面量 `bash`
+    #   + 字面量 `…start.sh`」这一种写法 ⇒ 像
+    #   `subprocess.run(["/bin/bash", str(sh), func])`、`[START_SH, "stop"]`
+    #   这种写法**扫不到** ⇒ 以后新写的测试用别的写法跑 start.sh 又忘了
+    #   设 PORT, 这道闸门**看不见**(今天靠人记住)。
+    #   ⇒ 现在改成: 找出**所有** subprocess 调用, 看它的参数里有没有
+    #     start.sh(字面量或**从 start.sh 路径赋来的变量**)。
+    # ⚠️ **2026-11-16 把这条扫描加宽了**: 原来只认「数组里字面量 `bash`
+    #   + 字面量 `…start.sh`」这一种写法 ⇒ 像
+    #   `subprocess.run(["/bin/bash", str(sh), func])`、`[START_SH, "stop"]`
+    #   这种写法**扫不到** ⇒ 以后新写的测试用别的写法跑 start.sh 又忘了
+    #   设 PORT, 这道闸门**看不见**(今天靠人记住)。
+    #   ⇒ 现在改成: 找出**所有**「函数调用 + 列表参数」, 看参数里有没有
+    #     start.sh(字面量或**从 start.sh 路径赋来的变量**)。
+    #     (不限于 subprocess.* —— 套件里不少测试用的是自己的 `run()` 包装。)
+    CALL_LIST_RE = re.compile(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\[(.*?)\]", re.S)
+    SH_ASSIGN_RE = re.compile(
+        r"([A-Za-z_][A-Za-z0-9_]{1,})\s*=\s*[^\n]*?[\"'][^\"']*start\.sh")
+
+    def _runs_start_sh(src):
+        sh_vars = set(SH_ASSIGN_RE.findall(src))
+        for _fn, blob in CALL_LIST_RE.findall(src):
+            if "start.sh" in blob:
+                return True
+            for v in sh_vars:
+                if re.search(r"\b%s\b" % re.escape(v), blob):
+                    return True
+        return False
+
     offenders = []
     runners = []
     for name in sorted(os.listdir(TESTS_DIR)):
         if not name.startswith("test_") or not name.endswith(".py"):
             continue
         src = open(os.path.join(TESTS_DIR, name), encoding="utf-8").read()
-        if not RUN_RE.search(src):
+        if not _runs_start_sh(src):
             continue
         runners.append(name)
         # 跑 start.sh ⇒ 必须有 PORT 的赋值(否则就是默认 8000 = 产线端口)
@@ -225,6 +292,22 @@ def main():
           "跑 start.sh 的: %s / 没设 PORT 的: %s" % (runners, offenders))
     check("test_usb_app_mode.py" in runners,
           "出事的那一个确实被这条扫描盯上了", runners)
+
+    # 扫描器**自检** —— 拿几段假代码验它真认得出来(不然这道闸门可能
+    #   因为正则写歪而**什么都看不见**, 却一直绿着)。
+    for probe in (
+        'subprocess.run(["bash", "start.sh", "stop"])',
+        'run(["bash", "start.sh", "start"])',
+        # 变量写法: 变量得**先**从 start.sh 的路径赋出来, 扫描器才认得
+        'sh = os.path.join(work, "start.sh")\n'
+        'subprocess.run(["/bin/bash", str(sh), "stop"])',
+        'START_SH = REPO / "start.sh"\n'
+        'p = subprocess.run([START_SH, "stop"], env=env)',
+    ):
+        check(_runs_start_sh(probe),
+              "扫描器认得出这种写法: %s" % probe)
+    check(not _runs_start_sh('subprocess.run(["ls", "-l", "/tmp"])'),
+          "扫描器不会把**不跑 start.sh** 的调用误判成跑了")
 
     # 具体盯住 2026-11-11 出事的那一个
     src = open(os.path.join(TESTS_DIR, "test_usb_app_mode.py"),

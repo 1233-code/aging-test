@@ -167,12 +167,29 @@ repair_log_holes() {
 #   · `python3 -m uvicorn server.main:app ...`   ← 现在用的
 #   · `venv/bin/uvicorn server.main:app ...`      ← 老写法
 # ⇒ cmdline 里带 "uvicorn" 或 "server.main" 都算。
+#
+# ⚠️ **但光看 cmdline 还不够 —— 还得看它是不是在「本项目」目录下**
+#   (2026-11-16 复查)。只按 cmdline 判 ⇒ **别人的 uvicorn 也算自己人**
+#   ⇒ 任何一次**没带 PORT** 的 `start.sh stop/restart`(新写的脚本 / 工人
+#   手敲 / 以后新增的回归用例)⇒ 默认端口 8000 ⇒ 端口上那个进程被当成
+#   「本服务的旧进程」杀掉 ⇒ **产线当场断服务**, 而日志里查不到凶手
+#   —— **2026-11-11 13:56 那次停产事故就是这个形状**。
+#   ⇒ 判据跟 `scripts/force_restart.sh` 对齐: cmdline 或 cwd **指着本项目
+#   目录**才算自己人(SCRIPT_DIR = 本 start.sh 所在目录)。
 is_our_server() {
-    local pid=$1 cl
+    local pid=$1 cl cwd
     [ -r "/proc/$pid/cmdline" ] || return 1
     cl="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
     case "$cl" in
-        *uvicorn*|*server.main*) return 0 ;;
+        *uvicorn*|*server.main*) ;;
+        *) return 1 ;;
+    esac
+    case "$cl" in
+        *"$SCRIPT_DIR"*) return 0 ;;
+    esac
+    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+    case "$cwd" in
+        "$SCRIPT_DIR"*) return 0 ;;
     esac
     return 1
 }

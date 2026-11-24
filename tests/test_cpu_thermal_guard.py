@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from server.tests import cpu as cpu_mod          # noqa: E402
 from server.tests.base import TestContext        # noqa: E402
+from server import db as db_mod                  # noqa: E402
 from tests._tmp import mkdtemp                   # noqa: E402
 
 # ── 数据目录换成临时目录 ──
@@ -160,8 +161,13 @@ temp = asyncio.run(cpu_mod._read_cpu_temp())
 check(temp == 76.0, "取最热的 CPU 核区 (大核 76℃, 小核 40℃)", temp)
 check(cpu_mod._read_cpu_zones is not None, "有独立的 _read_cpu_zones (报告要逐区列)")
 
-section("【2】起跑前就超温 ⇒ 不加压, 直接判不合格")
+section("【2】起跑前就超温 ⇒ 不加压, 判**未测**(skipped, 不是 failed)")
 
+# ⚠️ **2026-11-16 改 (B4)**: 原来这里判 failed「散热不合格」⇒ **冤枉好板子**:
+#   推荐顺序里 **gpu 紧挨 cpu、中间只隔 3 秒** ⇒ 这块热很可能是**我们自己
+#   3 秒前烤的**; 而且这一项**压根没加压** ⇒ 关于散热能力**一点结论都没有**。
+#   ⇒ 改判 skipped(整轮变 partial ⇒ 不放行, 但**不把好板子送去返修**)。
+#   ⚠️ 阈值一个字都没动(收手线 95℃ / 判定线 85℃ / 默认核数)。
 base = mkdtemp(prefix="aging-cpu-hot-")
 fake_dir, zone_temp, counter = make_fake_env(base)
 patch_cpu(fake_dir, zone_temp, counter, temp_base=99, temp_step=0)
@@ -169,11 +175,24 @@ with open(zone_temp, "w") as f:
     f.write("99000\n")          # 起跑前就 99℃ (收手线 95℃)
 result, logs = run_cpu({"times": 1, "duration_sec": 40, "slice_sec": 5,
                         "threads": 4, "max_temp_c": 85, "abort_temp_c": 95})
-check(result.status == "failed", "判 failed (板子自己就烤着)", result.status)
+check(result.status == "skipped",
+      "判 skipped —— 没加压就超温 ⇒ 这一项**没测成**, 不是「板子不合格」",
+      result.status)
 check(counter_value(counter) == 0, "**压根没起 stress-ng** —— 不拿满载去烤它",
       counter_value(counter))
 check("99" in (result.error or ""), "报错里带着实测温度", result.error)
 check(result.metrics.get("thermal_abort") == "是", "指标记了 thermal_abort")
+check(result.metrics.get("skipped_reason") == "start_temp_over_abort",
+      "跳过原因码单开一格", result.metrics.get("skipped_reason"))
+check("没测成" in (result.error or ""),
+      "原因第一句就讲「这一项没测成」", result.error)
+check("不等于板子不合格" in (result.error or ""),
+      "原因里说清不是板子的锅", result.error)
+# 轮级: 这一项 skipped ⇒ 整轮 partial(不放行), 但**不是 failed**(不误杀)
+check(db_mod.decide_run_status(
+    {"total": 1, "passed": 0, "failed": 0, "error": 0, "skipped": 1,
+     "not_run": 0, "aborted": 0}) == "partial",
+    "轮级判 partial —— 不放行, 但**不判 failed**(不冤枉好板子)")
 
 section("【3】跑的过程中超温 ⇒ 主动收手, 不再起下一片")
 
@@ -498,6 +517,48 @@ check(result.metrics.get("over_temp") is None,
       "没记 over_temp (半路停的峰值不作数)", result.metrics.get("over_temp"))
 check("超温" not in (result.error or ""),
       "报错里也不是超温", result.error)
+
+
+section("【14】工人按了「停止」+ 这一片冲到**收手线** ⇒ 也不许记成 failed (B3)")
+
+# 病根(改之前): 片跑完**先查温度、后查取消** ⇒ 工人按了「停止」、而这一片
+# 刚好冲到 95℃ ⇒ 记成 failed「散热不合格」⇒ **那次的真实原因(工人自己停了)
+# 被盖掉** ⇒ 报告上写着「板子散热不行」, 其实是我们自己掐的。
+# (旁边的 over_temp 分支早就有「只在正常跑完时判」的保护, thermal_abort
+#  这条漏了同样的保护 —— 这就是那个洞。)
+#
+# 这里把「跑一片」整个换成假的: 这一片**被取消了**, 而且峰值 97℃(≥ 收手线)。
+
+base = mkdtemp(prefix="aging-cpu-cancelhot-")
+fake_dir, zone_temp, counter = make_fake_env(base)
+patch_cpu(fake_dir, zone_temp, counter, temp_base=70, temp_step=0)
+
+
+async def _fake_slice(self, ctx, stress_bin, threads, slice_len, max_temp,
+                       pct_base, pct_span, label, evidence=None):
+    """假的一片: **被工人取消了**(killed), 而且这一片峰值 97℃(≥ 收手线)。"""
+    return {"rc": -1, "text": "", "killed": True, "peak_temp": 97.0,
+            "temp": 97.0, "error": None, "reason": "cancelled"}
+
+
+_orig_slice = cpu_mod.CPUTest._run_slice
+cpu_mod.CPUTest._run_slice = _fake_slice
+try:
+    result, logs = run_cpu({"times": 1, "duration_sec": 40, "slice_sec": 5,
+                            "threads": 4, "max_temp_c": 85, "abort_temp_c": 95})
+finally:
+    cpu_mod.CPUTest._run_slice = _orig_slice
+
+check(result.status == "stopped",
+      "判 stopped —— **先看是不是被取消了**, 再看温度(B3)", result.status)
+check(result.metrics.get("thermal_abort") != "是",
+      "没记 thermal_abort —— 半路停的峰值不作数", result.metrics.get("thermal_abort"))
+check("超温" not in (result.error or ""),
+      "报错里也不是「散热不合格」", result.error)
+check("停止" in (result.error or ""),
+      "原因写的是「工人中途按了停止」", result.error)
+check(result.metrics.get("peak_temp_c") == 97.0,
+      "峰值照样记下来(那是实测证据)", result.metrics.get("peak_temp_c"))
 
 
 print("\n" + ("全部通过" if not FAILS else f"有失败项 ({len(FAILS)})"))

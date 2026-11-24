@@ -219,8 +219,12 @@ def classify_reboot(text: str) -> Tuple[str, str]:
     hits = [ln for ln in text.splitlines()
             if _ORDERLY_SHUTDOWN_RE.search(ln)]
     if hits:
+        # ⚠️ **2026-11-16**: 这段说明会**原样印在报告上**(报告是 HTML,
+        #   **不跑 markdown**) ⇒ 源码里的 `**强调**` 在纸面上就是两颗星号
+        #   ⇒ 说明文字写成**不带星号**的版本。
+        #   ⚠️ **下面那几行是内核日志的原样输出** ⇒ 不许动(那是证据)。
         return ("软重启",
-                "上一次启动的日志里有**完整的关机序列** ⇒ 板子是**被软件重启**的"
+                "上一次启动的日志里有完整的关机序列 ⇒ 板子是被软件重启的"
                 "(有人/有服务执行了 reboot), 板子本身没崩:\n    "
                 + "\n    ".join(hits[:6]))
     # 没有关机序列 ⇒ 板子**不是**被 systemd 正常重启的, 是被硬拉死的
@@ -228,9 +232,11 @@ def classify_reboot(text: str) -> Tuple[str, str]:
     crit = [ln for ln in text.splitlines() if _CRITICAL_RE.search(ln)]
     if crit:
         extra = f"\n    最后一条相关记录: {crit[-1][:160]}"
+    # ⚠️ 同上: 说明文字不带星号(它会印在报告上); `extra` 里那行是内核日志
+    #   的原样输出 ⇒ 不许动。
     return ("硬复位",
-            "上一次启动的日志里**没有**关机序列 ⇒ 板子不是被 systemd 正常重启的, "
-            "是被**硬拉死**的(掉电 / PMIC 复位 / 看门狗复位 / `reboot -f` 这类"
+            "上一次启动的日志里没有关机序列 ⇒ 板子不是被 systemd 正常重启的, "
+            "是被硬拉死的(掉电 / PMIC 复位 / 看门狗复位 / `reboot -f` 这类"
             "不经过 systemd 的强制重启)" + extra)
 
 
@@ -1214,10 +1220,11 @@ def format_boot_evidence(evidence: str) -> str:
     """把证据整理成报告里那一段的样子。"""
     if not evidence:
         return ""
+    # ⚠️ 同上: 这段话会印在报告上 ⇒ 不带星号。
     return (
-        "板子为什么死 —— 下面是**上一次启动**的内核日志尾巴"
+        "板子为什么死 —— 下面是上一次启动的内核日志尾巴"
         "(重启动作把这轮测试连同日志一起带走了, 死因只留在这里; "
-        "开头那一行先分清上一次是**软重启**还是**硬复位**):\n"
+        "开头那一行先分清上一次是软重启还是硬复位):\n"
         + evidence
     )
 

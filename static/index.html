@@ -89,6 +89,21 @@
             </div>
         </header>
 
+        <!-- ⚠️ 2026-11-17: **全局提示条** —— 替代剩下的原生 `alert()`。
+             病根: 2026-11-16 把「开始测试」失败从原生框改成了界面上的一行字,
+             但关服务失败 / 重测失败 / 操作员的答复没送到这几处**还在弹原生框**
+             ⇒ 原生框会打断人, 连点两次叠两个框, 工人不知道自己那下点没点着。
+             ⇒ 统一收进这一条通道。
+             ⚠️ **橙底, 不是红底** —— 红底在这个项目里是「设备不合格」的颜色,
+             而这一条全是**工具自己**的问题(服务没连上 / 请求没送到)⇒
+             挂红色会被工人读成板子坏了。 -->
+        <div v-if="globalError" class="global-error" role="alert">
+            <span class="global-error-icon">⚠️</span>
+            <span class="global-error-text">{{ globalError }}</span>
+            <button class="btn-text global-error-close" @click="globalError = ''"
+                    title="关掉这条提示">知道了</button>
+        </div>
+
         <!-- 依赖检查 banner: 仅在配置页 + 有缺时显示
              ⚠️ 「缺失」(压根找不到) 和 「起不来」(找到了但缺共享库, rc=127)
                 是两回事 —— 后者 2026-11-06 在新设备上真的发生过(fio 缺
@@ -98,12 +113,11 @@
             <div class="dep-banner-icon">⚠</div>
             <div class="dep-banner-content">
                 <div class="dep-banner-title">
-                    <span v-if="depsInfo.critical_broken && depsInfo.critical_broken.length">
-                        {{ depsInfo.critical_broken.length }} 个关键工具起不来
-                    </span>
-                    <span v-else>
-                        缺失 {{ depsInfo.critical_missing.length }} 个关键工具
-                    </span>
+                    <!-- ⚠️ 标题**按实际有什么问题**来(2026-11-16 复查):
+                         以前写死「缺失 {{ critical_missing.length }} 个关键工具」
+                         ⇒ 只有一个**非关键**工具没就绪时, 标题会印「缺失 **0**
+                         个关键工具」—— 「0 个」比不说还吓人。 -->
+                    <span>{{ depsBannerTitle }}</span>
                 </div>
                 <div class="dep-banner-detail">
                     <span v-if="depsInfo.critical_broken && depsInfo.critical_broken.length">
@@ -115,6 +129,13 @@
                     </span>
                     <span v-if="depsInfo.critical_missing && depsInfo.critical_missing.length">
                         缺失: <span class="dep-missing">{{ depsInfo.critical_missing.join(', ') }}</span>
+                        <br>
+                    </span>
+                    <!-- ⚠️ **非关键**工具没就绪的那些(2026-11-16): 也得说清楚,
+                         否则标题说「关键工具都在」, 底下却一个字都不提 ⇒
+                         工人不知道到底哪儿没就绪。 -->
+                    <span v-if="depsOtherMissing && depsOtherMissing.length">
+                        其余工具没就绪: <span class="dep-missing">{{ depsOtherMissing.join(', ') }}</span>
                         <br>
                     </span>
                     <span v-if="depsInfo.fix_command">
@@ -154,8 +175,56 @@
                     <div class="config-head-actions">
                         <button class="btn-secondary" @click="selectAll(true)">全选</button>
                         <button class="btn-secondary" @click="selectAll(false)">全不选</button>
-                        <button class="btn-primary" @click="startTest" :disabled="!hasAnyEnabled">▶ 开始测试</button>
+                        <!-- ⚠️ **开跑请求在飞的时候按不动**(2026-11-16 复查):
+                             以前连点两下会**开两轮**, 还会弹两个原生框。 -->
+                        <button class="btn-primary" @click="startTest"
+                                :disabled="!hasAnyEnabled || starting">
+                            {{ starting ? '开跑中…' : '▶ 开始测试' }}
+                        </button>
                     </div>
+                </div>
+
+                <!-- ⚠️ 2026-11-23: 「这一轮要**整轮重测**」得让工人看见 ——
+                     闸门判死(板子重启过 ⇒ 那一轮作废)时进配置页, 界面把
+                     **所有项都勾上了**(那才是「全测」)⇒ 但「怎么突然全勾上了」
+                     没人解释 ⇒ 工人会以为界面抽风 ⇒ 配这一行说明为什么。 -->
+                <div v-if="forceFullNext" class="env-banner warn">
+                    ⚠ <b>这一轮要整轮重测(全测)</b> —— 板子重启过, 上一轮的结论已经作废
+                    <span class="env-note">所有测试项都给你勾上了 —— 请直接点「▶ 开始测试」; 要是取消勾选, 这一轮就还是有项没测成。</span>
+                </div>
+
+                <!-- ⚠️ 2026-11-23 用户定的第二句: 「历史界面不允许任何情况下的
+                     只测异常项, **只能全部重新测试**」⇒ 历史页给的是**重跑整轮**,
+                     点了以后**回到这里**, 已经把**那一轮要跑的那几项**全勾上了。
+                     ⚠️ 这是一句**中性说明** ⇒ 用 .env-banner.info(灰蓝) ——
+                     **不**用橙(那是「有项没测成」)更不用红(那是「设备不合格」)。 -->
+                <div v-if="historyRetestNote" class="env-banner info" role="status">
+                    <b>重新测试这一轮(全测)</b> —— {{ historyRetestNote }}
+                    <span class="env-note">这里不是补测: 原来过了的那几项也重跑一遍。要测别的, 自己改勾选。</span>
+                </div>
+
+                <!-- 2026-11-17: **这一轮大概要跑多久** —— 工人手上有几十台
+                     板子, 配完旋钮不知道要等多久 ⇒ 排不出下一批。
+                     ⚠️ **数字是后端算的**(每项的时长语义都不一样, 前端
+                     抄公式必然漏一处)⇒ 「算不出来」的项照实说「看设备」,
+                     **不编一个数字糊上去**。 -->
+                <div class="eta-line" v-if="eta">
+                    <span class="eta-icon">⏱</span>
+                    <span class="eta-text">{{ etaLabel }}</span>
+                </div>
+
+                <!-- ⚠️ 开跑失败: **界面里的一行字**, 不弹原生框(2026-11-16)。
+                     原生 alert 会打断人, 连点两次就叠两个框 ⇒ 工人不知道
+                     刚才那下点没点着。 -->
+                <div v-if="startError" class="start-error" role="alert">
+                    ⚠️ <b>没能开始测试</b> —— {{ startError }}
+                    <span class="start-error-note">测试结果没受影响, 改完再点一次「开始测试」就行。</span>
+                    <!-- ⚠️ 2026-11-24 复核: 这块**原来没有关闭按钮** ⇒ 上一轮
+                         开跑失败那句会一直挂在配置页上(工人从历史页回来也还
+                         在)⇒ 看着像**这一轮**起不来 ⇒ 给一个「知道了」按钮。 -->
+                    <button class="btn-secondary start-error-close"
+                            @click="startError = ''"
+                            title="关掉这一条">知道了</button>
                 </div>
 
                 <!-- §8.2 本轮测试人员: 放在「测试配置」下面**第一个**。
@@ -178,7 +247,8 @@
                          v-for="t in orderedTests"
                          :key="t.name">
                         <label class="test-row">
-                            <input type="checkbox" v-model="tests[t.name].enabled">
+                            <input type="checkbox" v-model="tests[t.name].enabled"
+                                   @change="loadEta">
                             <span class="test-name">{{ t.display_name }}</span>
                             <span class="test-desc">{{ t.description }}</span>
                         </label>
@@ -249,6 +319,39 @@
                     </div>
                 </div>
             </section>
+            <!-- =============== 删除本机上的应用 (只有 deb 版有) =============== -->
+            <!-- ⚠️ `v-if="cleanupPlan"` —— 后端**只在装成 deb 时**才下发这一项
+                 (U 盘版永远是 null: U 盘版的「应用」就是那根盘, 删不得;
+                  开发机上也没有 —— 代码删了就干活不了了)。
+                 详见 server/cleanup.py。 -->
+            <section v-if="cleanupPlan" class="cleanup-panel">
+                <div class="cleanup-head">
+                    <h3>测完了? 把这个应用从本机删掉</h3>
+                    <span class="cleanup-tag">只删应用, 报告留着</span>
+                </div>
+                <div class="cleanup-cols">
+                    <div class="cleanup-col cleanup-keep">
+                        <div class="cleanup-col-title">✅ 会保留</div>
+                        <ul>
+                            <li v-for="(k, i) in cleanupPlan.keep" :key="'k' + i">{{ k }}</li>
+                        </ul>
+                    </div>
+                    <div class="cleanup-col cleanup-remove">
+                        <div class="cleanup-col-title">🗑 会删掉</div>
+                        <ul>
+                            <li v-for="(r, i) in cleanupPlan.remove" :key="'r' + i">{{ r }}</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="cleanup-actions">
+                    <button class="btn-danger" @click="openCleanup" :disabled="isRunning">
+                        🗑 删除老化测试(保留报告)
+                    </button>
+                    <span class="cleanup-hint">
+                        会弹窗确认才动手(检查没过的话按钮按不动) · 报告不会没
+                    </span>
+                </div>
+            </section>
         </main>
 
         <!-- =============== 向导式测试页 (一个测试一个界面) =============== -->
@@ -275,6 +378,27 @@
                                 title="跳过当前这一项, 直接测下一项 (当前项记「跳过」)">⏭ 下一项</button>
                         <button class="btn-danger" @click="stopTest"
                                 title="中止整轮测试, 直接跳到结果页 (当前项和后面的项都记「跳过」)">⏹ 停止</button>
+                    </div>
+                    <!-- ⚠️ 2026-11-16 (E3): 「停止」/「下一项」的失败提示摆在这儿
+                         —— **不弹原生框**(会打断人), 也不静默失败(原来网络层
+                         一失败, 界面上一个字都没有, 工人以为按钮坏了)。 -->
+                    <div v-if="actionError" class="wizard-action-error">
+                        ⚠️ {{ actionError }}
+                    </div>
+                </div>
+
+                <!-- ⚠️ 2026-11-17: **整轮的项状态带** ——
+                     病根: 这一屏原来只有「当前项」+「上一项」+ 一根总进度条
+                     ⇒ 一轮十几分钟, 哪几项已经测完、结果是什么, 全要等
+                     跑完看总结页才看得见。
+                     ⇒ 一行一个药丸(名称 + 状态色), 当前项高亮。
+                     ⚠️ **只是显示, 不做成能点的** —— 后端没有「跳到第 N 项」
+                     这个动作(只有「下一项」/「停止」), 做成能点的会让人以为能点。 -->
+                <div class="wizard-strip" v-if="wizardStrip.length">
+                    <div v-for="w in wizardStrip" :key="w.name"
+                         :class="['wizard-strip-item', w.status, { 'is-current': w.is_current }]">
+                        <span class="status-dot"></span>
+                        <span class="wizard-strip-name">{{ w.display_name }}</span>
                     </div>
                 </div>
 
@@ -358,7 +482,13 @@
                         {{ summaryEmoji }}
                     </div>
                     <h1 class="summary-title">
-                        {{ passedCount }} 通过 / {{ failedCount + errorCount }} 失败 / {{ skippedCount }} 跳过
+                        <!-- ⚠️ **口径跟下面那两块卡片对齐**(2026-11-16 复查):
+                             · 「未通过」= failed + error(跟红卡片**同一个桶**);
+                             · 「未测」  = skipped + stopped —— 以前这里只写
+                               skipped, **中途停止没跑到的那批不见了**;
+                             · 以前写「失败」「跳过」, 跟卡片上的「未通过」
+                               「未测」**两套词**, 工人得自己对。 -->
+                        {{ passedCount }} 通过 / {{ notPassedItems.length }} 未通过 / {{ notTestedItems.length }} 未测
                     </h1>
                     <!-- §9.2 行 1593/1595: 汇总行必须披露未测项, 并把通过率与
                          「已测 M / 共勾选 K」一起摆出来 —— 光看「8 通过 / 0 失败」
@@ -369,9 +499,59 @@
                         通过率 {{ passRateText }}
                         <span class="summary-rate-note">(已测 {{ executedCount }} / 共勾选 {{ plannedCount }})</span>
                     </div>
-                    <div class="env-banner warn" v-if="notTestedItems.length">
-                        ⚠️ <b>本次有 {{ notTestedItems.length }} 项未测</b> —— {{ notTestedText }}
-                        <span class="env-note">未测项不计入通过率, 需人工确认是否放行</span>
+                    <!-- ⚠️ 2026-11-13: 「没通过」的信号也要**一眼看得见** ——
+                         用户原话: 「有失败项的时候也需要这样提醒没通过, 让工人检查
+                         挑出来检查一下」⇒ 跟下面那块未测卡片**同一个做法**:
+                         一整块卡片 + **点名是哪几项** + 每个没通过的项那一行打个牌。
+                         ⚠️ 这次用**红色**: 「没通过」= 设备不合格(§9.1), 跟「未测」
+                         (要补测)**性质不同** ⇒ 颜色必须区分开, 混在一起就成了吓人。
+                         ⚠️ 卡片摆在未测那块**上面** —— 严重的排前面。 -->
+                    <div class="failed-banner" v-if="notPassedItems.length">
+                        <div class="failed-banner-t">
+                            ⚠ <b>本次有 {{ notPassedItems.length }} 项未通过 —— 请检查这 {{ notPassedItems.length }} 项</b>
+                        </div>
+                        <div class="failed-banner-names">{{ notPassedText }}</div>
+                        <!-- ⚠️ **「没通过」里有两种东西**, 提示词不能一律说
+                             「检查设备」(2026-11-16 复查):
+                             · failed = 设备**真的没过** → 查设备(也可能是工位/接线);
+                             · error  = 这一项**没测成**(工具/环境问题) → 查工具, 重测。
+                             对「没测成」的项也说「检查设备」= 把跟板子无关的问题
+                             算到板子头上 ⇒ 好板子被误判不合格。 -->
+                        <div class="failed-banner-note"
+                             v-if="notPassedFailedItems.length">
+                            其中 <b>{{ notPassedFailedItems.length }}</b> 项是<b>设备没过</b> —— 请<b>逐项检查设备</b>(是设备的问题, 还是工位/接线的问题), 原因见下面每一项
+                        </div>
+                        <div class="failed-banner-note"
+                             v-if="notPassedErrorItems.length">
+                            其中 <b>{{ notPassedErrorItems.length }}</b> 项是<b>这一项没测成</b>(工具/环境问题, 不是板子的锅) —— 按那一项写的原因处理完<b>重测</b>
+                            <!-- ⚠️ 2026-11-23 复核: 闸门拦下来时, 那个「🔂 重测」
+                                 按钮**已经不出现**了 ⇒ 卡片里再说「请重测」,
+                                 工人照着卡片找入口 ⇒ 找不到(入口没了) ⇒
+                                 改说「这一轮要整轮重测」。 -->
+                            <span v-if="retestBlocked">—— 但这一轮<b>不能只补测几项</b>(见上面那块提示), 要<b>整轮重测</b></span>
+                        </div>
+                    </div>
+                    <!-- ⚠️ 2026-11-13: 「请重测」这个信号要**一眼看得见** ——
+                         用户原话: 「我总感觉那个让工人重测的信号不是太明显」。
+                         病根: 未测的提示原来只是**标题下面一行小字**(env-banner),
+                         工人扫一眼就略过了 ⇒ 那一行等于没写。
+                         ⇒ 改成**一整块橙色卡片**(左边一道粗橙条 + 橙底 + 大字),
+                           三行: ①「本次有 N 项未测 —— 请重测这 N 项」;
+                           ②**把没测的项名列出来**(工人一眼知道要补哪几项);
+                           ③「未测项不计入通过率, 本轮结论不是「整体通过」」。
+                         ⚠️ **不加按钮**(用户定的): 按钮多一个就多一个误触点,
+                         重测入口仍是那一排里的「🔂 重测失败/跳过/没跑到」。 -->
+                    <div class="untested-banner" v-if="notTestedItems.length">
+                        <div class="untested-banner-t">
+                            ⚠ <b>本次有 {{ notTestedItems.length }} 项未测 ——
+                                <template v-if="retestBlocked">这一轮要<b>整轮重测</b>(见上面那块提示)</template>
+                                <template v-else>请重测这 {{ notTestedItems.length }} 项</template>
+                            </b>
+                        </div>
+                        <div class="untested-banner-names">{{ notTestedText }}</div>
+                        <div class="untested-banner-note">
+                            未测项不计入通过率, 本轮结论不是「整体通过」
+                        </div>
                     </div>
                     <div :class="['summary-status', lastStatus]">
                         {{ summaryStatusText }}
@@ -382,8 +562,12 @@
                     <!-- §7.7 合并重测: 这一轮是「记录 #N 的重测轮」, 结果已经并回
                          那条记录了 —— **说清楚**, 免得工人以为刚才只测了重测的那
                          几项(页面上「5 通过」是合并后的口径, 不是这一轮的)。 -->
-                    <div v-if="mergedParent" class="env-banner">
-                        ✅ <b>已合并到记录 #{{ mergedParent }}</b> —— 上面是**合并后**的结果
+                    <!-- ⚠️ 2026-11-16 (E1): 用**橙底**不用红底 —— 这是一条
+                         「已经合并好了」的好消息, 红的那个样式是「设备没通过」
+                         ⇒ 工人扫一眼红色会以为板子不合格。
+                         (跳过的项也一样: 「没测成」不是「不合格」, 见下面那处。) -->
+                    <div v-if="mergedParent" class="env-banner warn">
+                        ✅ <b>已合并到记录 #{{ mergedParent }}</b> —— 上面是<b>合并后</b>的结果
                         (原来通过的项 + 重测后通过的项), 那一份报告也已更新。
                         <span class="env-note">历史记录里那条现在排在最上面</span>
                     </div>
@@ -396,6 +580,30 @@
                     </div>
                 </div>
 
+                <!-- ⚠️ 2026-11-16: **有几项的结果没存进历史记录** —— 说清楚
+                     「现在能不能用」: 结论**仍然有效**(报告里是齐的), 只是
+                     历史记录里会缺那几行。
+                     ⚠️ 用**橙底**不用红底: 红的那个是「设备没通过」, 这件事
+                     是工具自己的存取问题, 跟板子没关系 ⇒ 别让工人误会。
+                     ⚠️ **不许写「历史库」那三个字**(tests/test_frontend_history_db_silent.js
+                     守着): 工人看到「历史库坏了」会直接以为「这根盘不能用了」——
+                     而盘是好的, 只是这一轮有几行没写进去。 -->
+                <div v-if="dbWriteWarn.length" class="env-banner warn">
+                    ⚠️ <b>有 {{ dbWriteWarn.length }} 项的结果没存进历史记录</b> ——
+                    这一轮的结论<b>仍然有效</b>(报告里是齐的), 只是历史记录里会缺这几行
+                    <span class="env-note">缺的是: {{ dbWriteWarn.map(w => w.name).join('、') }} —— 回头查「历史记录」时看不到它们的明细</span>
+                </div>
+
+                <!-- 2026-11-18: **这一轮中途系统时钟被校正过** —— 中性说明。
+                     轮内的时间戳和总耗时按「起跑锚点 + 单调钟」算, **不受影响**
+                     (报告上有同一句说明)。⇒ 用**中性色**(info), 别用红/橙 ——
+                     那两种颜色在产线上分别代表「设备不合格」和「有项没测成」,
+                     挂一句中性说明只会让工人以为这一轮出事了。 -->
+                <div v-if="clockNote" class="env-banner info">
+                    🕒 <b>这一轮中途系统时钟被校正过</b> —— 本轮的时间戳和总耗时<b>不受影响</b>
+                    <span class="env-note">{{ clockNote }}</span>
+                </div>
+
                 <!-- §7.6 整轮异常终止时的原因。status=error 时各项计数全是 0,
                      光看「0 通过 / 0 失败 / 0 跳过」根本不知道出了什么事 ——
                      必须把后端记下的异常原文摆出来, 否则工人只能干瞪眼。 -->
@@ -404,43 +612,35 @@
                     <span class="env-note">这一轮的测试项没有跑完, 结果不作数, 请检查后重跑</span>
                 </div>
 
-                <div class="summary-list">
-                    <div v-for="r in resultList" :key="r.name" :class="['summary-row', r.status]">
-                        <div class="summary-status-icon">{{ statusText(r.status).split(' ')[0] }}</div>
-                        <div class="summary-row-content">
-                            <div class="summary-row-name">{{ r.display_name }}</div>
-                            <div v-if="r.metrics && Object.keys(r.metrics).length" class="summary-row-metrics">
-                                <span v-for="(v, k) in r.metrics" :key="k" class="summary-metric">
-                                    <span class="summary-metric-k">{{ k }}</span>
-                                    <span class="summary-metric-v">{{ fmtMetricValue(v) }}</span>
-                                </span>
-                            </div>
-                            <!-- §6.6 / §6.4: 跳过原因显式披露 —— 不能让「跳过」看起来像「通过」。
-                                 2026-10-29: 「环境原因」和「用户主动」(停止/下一项) 提示语分开。 -->
-                            <div
-                                v-if="r.status === 'skipped' && r.metrics && r.metrics.skipped_reason"
-                                class="env-banner"
-                            >
-                                ⚠️ <b>{{ skipReasonLabel(r.metrics.skipped_reason) }}</b> —— {{ envReasonText(r.metrics.skipped_reason) }}
-                                <span class="env-note">{{ skipReasonNote(r.metrics.skipped_reason) }}</span>
-                            </div>
-                            <div v-if="r.metrics && r.metrics.degraded" class="env-banner warn">
-                                ⚠️ <b>降级通过</b> —— {{ r.metrics.degraded_reason || '走了兜底路径' }}
-                                <span class="env-note">设备本身正常, 但工位环境有异常, 建议核查</span>
-                            </div>
-                            <div v-if="r.error" class="summary-row-error">{{ r.error }}</div>
-                        </div>
-                    </div>
+                <!-- ⚠️ §7.7「断电维修 ⇒ 必须全测」(2026-11-23 用户定的)——
+                     这一轮之后板子重启过(断电 / 维修 / 换过零件)⇒ 环境变了 ⇒
+                     只补测失败项不算数(原来「过了」的那几项**不会再跑一遍**)⇒
+                     这一轮的结论要作废, **重跑整轮**。
+                     ⚠️ **判据在后端**(`server/retest_gate.py`: 开机 ID 变了没有)
+                        —— 界面不自己另算一套 ⇒ 两边不会打架。
+                     ⚠️ **中性措辞**: 先说「现在能不能用」, 不许写「失败」。 -->
+                <div v-if="retestBlocked" class="env-banner warn" role="status">
+                    ⚠ <b>这一轮现在不能只补测几项</b> —— {{ retestGate.reason }}
+                    <span class="env-note">要继续测这一轮, 请点「🔁 重新测试」重跑整轮(全测)</span>
                 </div>
 
+                <!-- ⚠️ **2026-11-13: 按钮排从最下面搬到了这里**(在所有测试项
+                     **上面**、SN 那行**下面**)。病根: 按钮排在最后 ⇒ 测试项一多
+                     (十几项)就把它顶到屏幕外 ⇒ 工人**不知道下面还有按钮** ⇒
+                     「重测没测成的项」「导出报告」「历史记录」全找不着 ⇒ 只能
+                     以为这一轮跑完就完了。⇒ 按钮排摆在**结论区正下方**, 一打开
+                     总结页就看得见; 下面那一长串测试项仍然是**明细**, 往下翻。 -->
                 <div class="summary-actions">
                     <button class="btn-primary" @click="goConfig">🔁 重新测试</button>
                     <!-- §7.7 重测: 失败 / 出错 / **跳过** / **没跑到** 的项都算 ——
                          后面这些也是没测成(没接显示器 / 没插网线 / 卡槽是空的 /
                          中途停了 / 上一轮服务夭折), 补上料之后就该能重测, 所以跟
-                         失败项走同一个入口。 -->
+                         失败项走同一个入口。
+                         ⚠️ **2026-11-23**: 补测**只在本轮结束之后**能做(历史记录里
+                         那个入口撤了)⇒ 而且**板子重启过就不许补测**(见上面那块
+                         提示)⇒ `retestBlocked` 为真时这个按钮直接不出现。 -->
                     <button
-                        v-if="hasRetestableItems"
+                        v-if="hasRetestableItems && !retestBlocked"
                         class="btn-warning"
                         @click="retestNotPassed"
                         :disabled="isRunning"
@@ -465,6 +665,29 @@
                         :disabled="exportingId !== null"
                     >{{ exportingId !== null ? '导出中…' : '📄 导出 PDF 报告' }}</button>
 
+                    <!-- §8.2.6 上传报告到厂里的服务器 —— **工人手动触发**
+                         (2026-11-18 用户定的: 「上传到服务器的报告是需要工人
+                         手动触发的」)⇒ 服务不会自动往厂里传, 是工人点这一下。
+                         ⚠️ **没配上传地址 ⇒ 这个按钮根本不出现**(同磁盘空间
+                         提醒那条规矩: 没配就一个字都不显示)。
+                         ⚠️ **没有报告就不给这个按钮** —— 传的是「这一轮的报
+                         告」, 报告还没导出来就先导(导不出 ⇒ 那边也传不了)。 -->
+                    <button
+                        v-if="uploadConfigured && uploadUsable && reportPath"
+                        class="btn-secondary"
+                        @click="uploadRun(reportRunId || runId)"
+                        :disabled="uploadingId !== null"
+                        :title="uploadNote || '把这一轮的报告(PDF + 摘要)传到厂里的服务器; 传不上去也不影响测试结果'"
+                    >{{ uploadingId !== null ? '上传中…' : '☁️ 上传报告' }}</button>
+
+                    <!-- §8.2.6 / D17: **这一轮未测了几项** —— 摆在上传按钮旁。
+                         ⚠️ **只是把数摆出来, 不替操作者决定该不该传**(D16)——
+                            不弹框、不写「建议先重测」这类引导语。
+                         ⚠️ **中性色小字** —— 「未测」≠「不合格」(坑 16)。
+                         ⚠️ **N = 0 就不显示**(显示「未测 0 项」反而像有毛病)。
+                         ⚠️ 口径跟历史表那一列**完全一样**(skipped + not_run)。 -->
+                    <span v-if="summaryNotTestedText" class="not-tested-note">{{ summaryNotTestedText }}</span>
+
                     <button class="btn-secondary" @click="goHistory">📋 历史记录</button>
                     <!-- 这里原来还有一个「⏻ 关闭服务」, 2026-10-23 移除。
                          关闭服务**只在页面顶部有一个入口**(所有视图常驻)。
@@ -476,11 +699,68 @@
                 <!-- 导出失败的原因紧贴在按钮排**下面** —— 它解释的正是上面那个
                      按钮为什么还没变成「打开 PDF 报告」。隔远了就成了两块不相干的
                      信息。用橙条不用红条: §8.2 规定导出失败不阻断测试判定,
-                     红色会被工人当成「设备不合格」。 -->
+                     红色会被工人当成「设备不合格」。
+                     ⚠️ **跟着按钮排一起搬上来的** —— 它解释的就是上面那个按钮,
+                     隔远了就成了两块不相干的信息。 -->
+                <!-- §8.2.6 上传结果 —— **中性色的一条提示**, 跟「报告已存到
+                     U 盘」那条一个位置一个路子: 不弹框、不改本轮判定。
+                     ⚠️ **不许红底** —— 上传是**工具自己的事**, 不是板子的锅
+                     (红底在产线上 = 「设备不合格」)。 -->
+                <div v-if="uploadNote" class="upload-note">☁️ {{ uploadNote }}</div>
+
+                <!-- ⚠️ **上传配了但配得不对**(2026-11-20 B12)—— 按钮收起来,
+                     换一句人话。⚠️ **中性色** + **不许出现「失败」两个字**
+                     (上传是工具自己的事, 不是板子的锅)。⚠️ **第一句先说
+                     「现在能不能用」** ⇒ 再说缺什么(界面规矩)。 -->
+                <div v-if="uploadConfigNote" class="upload-note">☁️ {{ uploadConfigNote }}</div>
+
                 <div v-if="reportError" class="report-inline-note">
                     ⚠️ PDF 报告没导出成 —— <b>测试结果已正常保存, 本轮判定不受影响</b>。
                     原因: <span class="report-reason">{{ reportError }}</span>
                     <span class="report-note">处理完后点上面那个「导出 PDF 报告」补上即可, 不用重跑整轮老化。</span>
+                </div>
+
+                <div class="summary-list">
+                    <div v-for="r in resultList" :key="r.name" :class="['summary-row', r.status]">
+                        <div class="summary-status-icon">{{ statusText(r.status).split(' ')[0] }}</div>
+                        <div class="summary-row-content">
+                            <div class="summary-row-name">
+                                {{ r.display_name }}
+                                <!-- ⚠️ 未测的项要**当场**看得出是「压根没测」,
+                                     不能只靠状态图标 —— 颜色扫过去太快,
+                                     工人一眼扫过去只记得「都测过了」。 -->
+                                <span class="row-tag-untested"
+                                      v-if="r.status === 'skipped' || r.status === 'stopped'">未测</span>
+                                <!-- 「没通过」也打个牌 —— 红色, 跟「未测」的橙色分开。
+                                     ⚠️ error(这一项没测成)也算没通过, 同样要查。 -->
+                                <span class="row-tag-failed"
+                                      v-if="r.status === 'failed' || r.status === 'error'">未通过</span>
+                            </div>
+                            <div v-if="r.metrics && Object.keys(r.metrics).length" class="summary-row-metrics">
+                                <span v-for="(v, k) in r.metrics" :key="k" class="summary-metric">
+                                    <span class="summary-metric-k">{{ k }}</span>
+                                    <span class="summary-metric-v">{{ fmtMetricValue(v) }}</span>
+                                </span>
+                            </div>
+                            <!-- §6.6 / §6.4: 跳过原因显式披露 —— 不能让「跳过」看起来像「通过」。
+                                 2026-10-29: 「环境原因」和「用户主动」(停止/下一项) 提示语分开。
+                                 ⚠️ 2026-11-16 (E1): 用**橙底**不用红底 —— 「这一项没测成」
+                                 是**要补测**, 不是「设备不合格」; 红底会被工人读成板子坏了
+                                 (红色是 failed 的颜色)。 -->
+                            <div
+                                v-if="r.status === 'skipped' && r.metrics && r.metrics.skipped_reason"
+                                class="env-banner warn"
+                            >
+                                ⚠️ <b>{{ skipReasonLabel(r.metrics.skipped_reason) }}</b> —— {{ envReasonText(r.metrics.skipped_reason) }}
+                                <span class="env-note">{{ skipReasonNote(r.metrics.skipped_reason) }}</span>
+                            </div>
+                            <div v-if="r.metrics && r.metrics.degraded" class="env-banner warn">
+                                ⚠️ <b>降级通过</b> —— {{ r.metrics.degraded_reason || '走了兜底路径' }}
+                                <span class="env-note">设备本身正常, 但工位环境有异常, 建议核查</span>
+                            </div>
+                            <div v-if="r.error" class="summary-row-error">{{ r.error }}</div>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- §8.2.3 报告存 U 盘的结果。**只是一条提示, 不弹窗** ——
@@ -498,11 +778,33 @@
         <main v-else-if="view === 'history'">
             <section class="history-panel">
                 <h2>历史记录</h2>
+                <!-- ⚠️ 2026-11-17: **原来这里有一个搜索框, 撤了** ——
+                     病根: **一台设备不会测很多次**(一轮十几分钟, 一天也就那么
+                     几轮)⇒ 历史表本来就不长, 找一条记录**扫一眼**就行 ⇒ 那个
+                     输入框是白占一行屏幕。
+                     ⚠️ **中间还撤过一次按 SN 筛** —— 一根盘配一块板 ⇒ 这张表里
+                     每行的 SN 都是同一个值 ⇒ 筛它等于「全中」或「全不中」。
+                     ⇒ 现在历史页就是**一张表**: 最近的在最上面(按
+                     `updated_at` 倒序), 记录多到一屏放不下时往下滚。
+                     SN 的追溯在**顶部**和**展开的详情**里, 没丢。 -->
                 <table class="history-table" v-if="history.length">
                     <thead>
                         <tr>
                             <th>#</th>
                             <th>SN</th>
+                            <!-- ⚠️ 2026-11-17: 这一列「SN」**中间撤过一次,
+                                 又加回来了** —— 撤的理由是「一根盘配一块板 ⇒
+                                 每行的 SN 都是同一个值」(筛选确实没意义), 但
+                                 **列留着好看**, 而且它是这一轮的追溯锚点
+                                 (万一是返修换过主板, 这一行显示的是**旧**SN,
+                                 与顶部的当前 SN 对不上 ⇒ 一眼就看出来)。
+                                 ⚠️ **撤掉的只是「按 SN 搜」**(搜索框整个撤了,
+                                 一台设备不会测很多次 ⇒ 表本来就不长)。 -->
+                            <!-- ⚠️ 2026-11-17: **「测试人员」这一列** ——
+                                 归档的人第一眼想看的就是「谁测的」; 原来它
+                                 只在展开详情里才有 ⇒ 找「昨天谁测的这些板子」
+                                 只能一条条点开。 -->
+                            <th>人员</th>
                             <th>开始时间</th>
                             <th>耗时</th>
                             <th>状态</th>
@@ -513,6 +815,16 @@
                                  读起来像「1 个通过 / 8 个失败」, 而实际是
                                  「8 项里通过了 1 项」。 -->
                             <th>通过/已测</th>
+                            <!-- ⚠️ 2026-11-20: 「未测」这一列(D17 / §21.9)——
+                                 操作者要**看得见这一轮少测了几项**, 才好决定
+                                 「传哪一份」(D16: 传哪一份由操作者自己选)。
+                                 ⚠️ **中性色小字** —— 「未测」≠「不合格」
+                                 (坑 16), 挂红底/橙底会被读成「这台板子有问题」。
+                                 ⚠️ **数字只有一个口径** = skipped + not_run
+                                 (`aborted` 是 skipped 的子集, 不许再加一遍)。
+                                 ⚠️ **N = 0 时这一格留空**(没东西要说就别占地方;
+                                 显示「未测 0 项」反而像有毛病)。 -->
+                            <th>未测</th>
                             <th>PDF</th>
                         </tr>
                     </thead>
@@ -523,14 +835,25 @@
                              详情是刚点的** —— 上一条还开着, 看着就是两段详情。
                              展开就地贴着, 视线不用离开刚才点的那个编号。 -->
                         <template v-for="h in history" :key="h.id">
+                            <!-- ⚠️ 2026-11-24 复核: 这一行原来**只能鼠标点**
+                                 (没有 tabindex / 没有键盘事件)⇒ 键盘用户**永远
+                                 展开不了详情** ⇒ 也就永远够不到详情里那个
+                                 「重新测试这一轮」按钮 ⇒ 补上 tabindex + 键盘。 -->
                             <tr class="history-row" :class="{ 'is-open': expandedId === h.id }"
-                                @click="toggleHistoryDetail(h.id)">
+                                tabindex="0" role="button"
+                                @click="toggleHistoryDetail(h.id)"
+                                @keydown.enter="toggleHistoryDetail(h.id)"
+                                @keydown.space.prevent="toggleHistoryDetail(h.id)">
                                 <td class="history-id">
                                     <span class="history-mark">{{ expandedId === h.id ? '▾' : '▸' }}</span>{{ h.id }}
                                 </td>
                                 <td :class="['sn-cell', { 'sn-unknown': !h.sn }]"
                                     :title="h.sn || '这一轮没记到 SN —— 归档前请人工核对设备'">
                                     {{ h.sn || 'unknown' }}
+                                </td>
+                                <td class="operator-cell"
+                                    :title="h.operator || '这一轮没记测试人员'">
+                                    {{ h.operator || '—' }}
                                 </td>
                                 <td>{{ formatTime(h.started_at) }}</td>
                                 <td>{{ formatDuration(h.started_at, h.finished_at) }}</td>
@@ -552,6 +875,10 @@
                                 </td>
                                 <td v-if="h.summary">{{ h.summary.passed }} / {{ h.summary.total }}</td>
                                 <td v-else>-</td>
+                                <!-- 「未测几项」那一格 —— 数字口径见上面表头的说明。
+                                     ⚠️ **没有 summary 就显示「—」**(跟旁边那列一致),
+                                     **不许显示 NaN**。 -->
+                                <td class="not-tested-cell">{{ notTestedCellText(h.summary) }}</td>
                                 <!-- 导出状态只用一个记号表示, 不做成整列按钮: 这一列
                                      唯一的动作是「看/重导」, 逐行放按钮会让人误以为
                                      每行都要点什么。详情页里才是操作区。 -->
@@ -563,14 +890,14 @@
                                  @click.stop —— 详情里有「导出 PDF」按钮, 点了
                                  不能连带把这一行收起来。 -->
                             <tr v-if="expandedId === h.id" class="history-expand-row">
-                                <td colspan="7">
+                                <td colspan="9">
                                     <div class="history-detail"
                                          v-if="historyDetail && historyDetail.id === h.id"
                                          @click.stop>
                                         <!-- 标题在左, 操作在右 (§7.7 合并重测)。
-                                             「重测没测成的项」摆在右边 —— 它是这一轮最想做的
-                                             动作(这一轮不合格, 就地把它修好), 不该藏在
-                                             下面的 PDF 那一行里。 -->
+                                             ⚠️ 2026-11-23: 右边原来那个「重测没测成的项」
+                                             **撤了**(补测只在本轮结束之后能做, 断电维修过
+                                             更必须全测 —— 见下面 .history-detail-actions)。 -->
                                         <div class="history-detail-head">
                                             <h3>
                                                 报告 #{{ historyDetail.id }}
@@ -594,19 +921,28 @@
                                             </h3>
 
                                             <div class="history-detail-actions">
-                                                <!-- §7.7 重测没测成的项 —— 和总结页那个按钮是**同一个**
-                                                     功能, 只是目标不同: 这里重测的是**这条记录**。
-                                                     只给正式轮出: 重测轮是过程, 归档对象始终是
-                                                     最初那一轮, 在重测轮上再重测只会套娃。
-                                                     挑的项 = 失败 / 出错 / **跳过** / **没跑到**
-                                                     (后两类也是没测成, 补上料之后就该能重测)。 -->
-                                                <button v-if="!historyDetail.mini_of && historyRetestableNames(historyDetail).length"
-                                                        class="btn-warning"
-                                                        @click="retestHistoryRun(historyDetail)"
-                                                        :disabled="isRunning"
-                                                        :title="isRunning ? '当前有测试在运行, 结束后才能重测' : '只重测这一轮失败/出错/跳过/没跑到的项, 通过后并回本记录并更新报告'">
-                                                    🔂 重测失败/跳过/没跑到 ({{ historyRetestableNames(historyDetail).length }})
+                                                <!-- ⚠️ 2026-11-23 用户定的第二句: 「历史界面**不允许
+                                                     任何情况下**的只测异常项, **只能全部重新测试**」。
+                                                     ⇒ 这里给的是**重跑整轮**(把这一轮要跑的那几项
+                                                     全勾上, 回配置页, 点「开始测试」)——
+                                                     **不是**补测失败项/未测项。
+                                                     ⚠️ 名字里带「重测」是给工人看的; 它走的是
+                                                     `startFullRoundFromHistory()`, **不**碰
+                                                     `/api/test/retest`(那个接口是补测专用的)。 -->
+                                                <button class="btn-secondary" @click="startFullRoundFromHistory()">
+                                                    🔁 重新测试这一轮(全测)
                                                 </button>
+                                                <span class="pdf-note">重跑整轮 —— 原来过了的那几项也重跑一遍</span>
+                                                <!-- ⚠️ §7.7 **这里原来的「重测失败/跳过/没跑到」按钮撤了**
+                                                     (2026-11-23 用户定的: 「我想把历史记录里面的重测去掉」)。
+                                                     病根: 补测**只跑失败项 + 没测到的项** ⇒ 原来「过了」的
+                                                     那几项**不会再跑一遍**。而历史记录里的那一轮往往是
+                                                     **上一轮** —— 板子在这中间**断电修过 / 拆过 /
+                                                     换过件**太正常了 ⇒ 补测完那份报告会写成「全部通过」
+                                                     ⇒ **把一块状态未知的板子当成合格的**。
+                                                     ⇒ 补测只留在**本轮结束之后**(总结页那个按钮),
+                                                     而且板子重启过 ⇒ **必须全测**
+                                                     (`server/retest_gate.py` 判)。 -->
                                                 <!-- §8.2 PDF 操作区。pdf_path 空 = 这一轮没导出过(自动导出
                                                      失败, 或这轮是老库记录), 给「重新导出」而不是给一个
                                                      点了没反应的下载链接。 -->
@@ -616,15 +952,44 @@
                                                     <span class="pdf-note">已导出</span>
                                                 </template>
                                                 <template v-else>
+                                                    <!-- ⚠️ **全局锁**(2026-11-16): 以前只禁
+                                                         「正在导出的那一条」⇒ 导出 A 的
+                                                         时候还能点 B ⇒ 排出去两个
+                                                         chromium(机器扛不住)。 -->
                                                     <button class="btn-secondary" @click="exportPdf(historyDetail.id)"
-                                                            :disabled="exportingId === historyDetail.id">
-                                                        {{ exportingId === historyDetail.id ? '导出中…' : '📄 导出 PDF' }}
+                                                            :disabled="exportingId !== null">
+                                                        {{ exportingId !== null ? '导出中…' : '📄 导出 PDF' }}
                                                     </button>
                                                     <span class="pdf-note">这一轮还没有 PDF 报告</span>
                                                 </template>
+                                                <!-- §8.2.6 上传这一轮到厂里的服务器 ——
+                                                     **工人手动点一下才传**; 没配上传
+                                                     地址 ⇒ 这一块根本不出现。
+                                                     ⚠️ 传失败只是「没传上去」, **跟
+                                                     这一轮合不合格毫无关系**。 -->
+                                                <button v-if="uploadConfigured && uploadUsable && historyDetail.pdf_path"
+                                                        class="btn-secondary"
+                                                        @click="uploadRun(historyDetail.id)"
+                                                        :disabled="uploadingId !== null">
+                                                    {{ uploadingId !== null ? '上传中…' : '☁️ 上传这一轮' }}
+                                                </button>
+                                                <span class="upload-state"
+                                                      v-if="uploadConfigured && uploadUsable && historyDetail.pdf_path && uploadStates[historyDetail.id]">
+                                                    {{ uploadStateText(uploadStates[historyDetail.id]) }}
+                                                </span>
+                                                <!-- ⚠️ **配了但配得不对**(B12)—— 按钮
+                                                     不摆出来, 换一句人话(中性色)。 -->
+                                                <div v-if="uploadConfigNote" class="upload-note"
+                                                     style="margin-top:8px">☁️ {{ uploadConfigNote }}</div>
                                             </div>
                                         </div>
-                                        <div class="pdf-error" v-if="exportError">{{ exportError }}</div>
+                                        <!-- ⚠️ 报错**按这一条记录**来(2026-11-16):
+                                             以前是一个全局串 ⇒ 给别的记录补导失败,
+                                             这句会挂到**当前展开的这条**底下。 -->
+                                        <div class="pdf-error"
+                                             v-if="exportErrors && exportErrors[historyDetail.id]">
+                                            {{ exportErrors[historyDetail.id] }}
+                                        </div>
 
                                         <!-- §7.7 重测记录 —— 重测轮**不单独占历史列表的一行**
                                              (它是过程, 归档对象是最初那一轮, §7.7.4)。
@@ -687,18 +1052,26 @@
                         </template>
                     </tbody>
                 </table>
-                <p v-else class="empty">暂无历史记录</p>
+                <p v-if="!history.length" class="empty">暂无历史记录</p>
             </section>
         </main>
 
         <!-- =============== TF 卡"未插"提示 (任意视图上叠加) =============== -->
-        <div v-if="tfPrompt.visible" class="modal-mask" @click.self="tfSkip">
-            <div class="modal">
-                <h3>💳 TF 卡未检测到</h3>
+        <!-- ⚠️ **故意不给 @click.self**(2026-11-16 复查): 以前点弹窗外面
+             **等于按了「跳过此项」** —— 手一抖就把这一项的结论丢了(而且
+             丢得**悄无声息**: 界面上只多一条「跳过」, 没人知道是误点)。
+             ⇒ 点外面**什么也不做**; 要跳过就点「跳过此项」那个按钮。 -->
+        <div v-if="tfPrompt.visible" class="modal-mask">
+            <div id="tf-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="tf-modal-title">
+                <h3 id="tf-modal-title">💳 TF 卡未检测到</h3>
                 <p class="modal-msg">
                     卡槽里没检测到 TF 卡(设备不在)。该测试已标为 <b>skipped</b>。<br>
                     选 一个操作:
                 </p>
+                <!-- ⚠️ 2026-11-17: **答复没送到时, 弹窗留着 + 这里写明原因**
+                     (原来是把弹窗收掉再弹一个原生框 ⇒ 工人既看不到提示,
+                     也**没法再点一次**, 而后端还在等他)。 -->
+                <p v-if="tfPrompt.error" class="modal-error">{{ tfPrompt.error }}</p>
                 <div class="actions">
                     <button class="btn-secondary" @click="tfSkip">跳过此项</button>
                     <button class="btn-primary" @click="tfInserted">已插好 · 重测仅 TF 卡</button>
@@ -708,20 +1081,75 @@
         </div>
 
         <!-- =============== 网口"未插网线"提示 (§6.6, 任意视图上叠加) =============== -->
-        <div v-if="ethPrompt.visible" class="modal-mask" @click.self="ethSkip">
-            <div class="modal is-alert">
-                <h3>🔌 未插网线</h3>
+        <!-- ⚠️ **同样不给 @click.self**(2026-11-16): 点弹窗外面**不等于
+             「跳过」** —— 误点一下就丢掉一项结论, 还是悄悄的。 -->
+        <div v-if="ethPrompt.visible" class="modal-mask">
+            <div id="eth-modal" class="modal is-alert" role="dialog" aria-modal="true" aria-labelledby="eth-modal-title">
+                <h3 id="eth-modal-title">🔌 未插网线</h3>
                 <p class="modal-msg">
                     <code>ethtool</code> 报 <b>Link detected: no</b> —— PHY 层没链路。<br>
                     该测试已标为 <b>skipped</b>（环境问题，<b>不计入通过率</b>）。<br>
                     选一个操作:
                 </p>
+                <p v-if="ethPrompt.error" class="modal-error">{{ ethPrompt.error }}</p>
                 <div class="actions">
                     <button class="btn-secondary" @click="ethSkip">跳过此项</button>
                     <button class="btn-primary" @click="ethPlugged">已插好 · 重测仅网口</button>
                 </div>
                 <p class="modal-hint">
                     重测会重走 §6.6 三步：链路 → DHCP（失败转静态兜底）→ 三级降级 ping。
+                </p>
+            </div>
+        </div>
+
+        <!-- =============== 「删除应用」确认弹窗 =============== -->
+        <!-- ⚠️ **故意不给 @click.self** —— 点弹窗外面**不许**关掉它:
+             这是个会删东西的确认框, 不许被误点一下就没了。 -->
+        <div v-if="cleanupPrompt.visible" class="modal-mask">
+            <div id="cleanup-modal" class="modal is-alert" role="dialog" aria-modal="true" aria-labelledby="cleanup-modal-title">
+                <h3 id="cleanup-modal-title">🗑 确认删除老化测试</h3>
+                <p class="modal-msg">
+                    这会把应用从这台机器上删掉:<br>
+                    · 应用代码与 python 环境<br>
+                    · 随包带过去的测试工具(fio / glmark2 / memtester 等)<br>
+                    · 配置、启动命令、桌面图标<br>
+                    · 服务日志<br>
+                    <br>
+                    ✅ <b>报告与历史记录保留</b>:<br>
+                    <code>{{ cleanupPrompt.reports_dir }}</code>
+                </p>
+                <p v-if="cleanupPrompt.error" class="cleanup-error">{{ cleanupPrompt.error }}</p>
+                <!-- ⚠️ 2026-11-17: Esc = 取消(这个弹窗里取消不丢任何结论,
+                     所以 Esc 取消是安全的 —— 跟 TF 卡/网口那两个弹窗不一样,
+                     那两个的 Esc **什么都不做**, 见 app.js 的 onKeydown)。 -->
+                <p class="modal-hint">按 Esc 或点「取消」即可不做任何改动。</p>
+                <div class="actions">
+                    <button class="btn-secondary" @click="cancelCleanup"
+                            :disabled="cleanupPrompt.busy">取消</button>
+                    <button class="btn-danger" @click="confirmCleanup"
+                            :disabled="cleanupPrompt.busy || !cleanupPrompt.ready">
+                        确认删除
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- =============== 删除进行中 / 已完成 (全屏, 盖住一切) =============== -->
+        <div v-if="cleanupState !== 'idle'" class="cleanup-screen">
+            <div class="cleanup-card">
+                <div class="cleanup-emoji">{{ cleanupState === 'done' ? '✅' : '🗑' }}</div>
+                <h1>{{ cleanupState === 'done' ? '删除完成' : '正在删除…' }}</h1>
+                <p class="cleanup-msg" v-if="cleanupState !== 'done'">
+                    服务马上就会停, 这个页面随即失效。<br>
+                    现在可以关掉这个浏览器页面了。
+                </p>
+                <p class="cleanup-msg" v-else>
+                    应用已经从这台机器上删掉了。<br>
+                    <b>报告保留在</b>: <code>{{ cleanupReportsDir }}</code>
+                </p>
+                <p class="cleanup-hint" v-if="cleanupState === 'done'">
+                    把报告拷走之后, 这台机器就可以交出去了。<br>
+                    卸载日志: <code>{{ cleanupLogPath }}</code>
                 </p>
             </div>
         </div>
@@ -749,7 +1177,7 @@
             <div class="boot-fallback-emoji">🖥️</div>
             <h1>界面没能加载出来</h1>
             <p class="boot-fallback-msg">
-                后台服务是好的(健康检查能通), 挂掉的是**界面**这一层。
+                后台服务是好的(健康检查能通), 挂掉的是<b>界面</b>这一层。
             </p>
             <p class="boot-fallback-reason boot-reason-vue">
                 界面框架文件(static/vue.global.prod.js)没找到 —— 多半是 U 盘里的
@@ -760,7 +1188,7 @@
                 文件不完整。
             </p>
             <p class="boot-fallback-hint">
-                这**跟板子合不合格没关系** —— 界面没起来的时候测试还没开始跑,
+                这<b>跟板子合不合格没关系</b> —— 界面没起来的时候测试还没开始跑,
                 盘上的历史记录和报告都不受影响。<br>
                 服务是好的, 重新打开界面就行; 还是不行就换一根完整的盘。
             </p>

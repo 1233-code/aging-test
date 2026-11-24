@@ -34,6 +34,7 @@
     ⇒ 提醒不写「剩余多少 MB」, 写**「还能存约多少台设备」** —— 那才是
       工人能拿来做决定的数。
 """
+import os
 import shutil
 from typing import Optional
 
@@ -74,6 +75,33 @@ def _free_text(free_mb: float) -> str:
     if free_mb >= 1024:
         return f"{free_mb / 1024:.1f} GB"
     return f"{int(free_mb)} MB"
+
+
+def queue_bytes(queue_dir: Optional[str] = None) -> int:
+    """上传队列占多少字节 —— **队列也住在数据根上**, 吃的是同一个盘。
+
+    ⚠️ **为什么要有它**(B9): 队列里的每一份都是一份报告 PDF 的**副本**
+    (约 1.5MB 一份)⇒ 队列要是涨起来, 吃的正是工人存报告的那个盘。
+    ⚠️ **可用空间本来就已经算上它了**(`shutil.disk_usage` 报的是**剩下**
+    的空间, 队列占的那些已经不在里面)⇒ 所以这个数**不是**用来算剩余的,
+    是用来给队列**自己**定上限的(见 `server/upload.py::trim_queue`)。
+    ⚠️ **调用方给目录路径**(这里不认识 upload 模块 ⇒ 两个模块不互相咬)。
+    ⚠️ **读不到就当 0** —— 绝不能因为读不到就把测试搞挂(同上面的规矩)。
+    """
+    if not queue_dir:
+        return 0
+    total = 0
+    try:
+        with os.scandir(str(queue_dir)) as it:
+            for e in it:
+                try:
+                    if e.is_file():
+                        total += e.stat().st_size
+                except OSError:
+                    continue
+    except (OSError, TypeError):
+        return 0
+    return total
 
 
 def _disk_name() -> str:
@@ -121,16 +149,23 @@ def disk_warning(path: Optional[str] = None) -> Optional[dict]:
     level = "critical" if free < CRITICAL_FREE_MB else "warn"
     left = int(free / PER_DEVICE_MB)
     what = _disk_name()
+    # ⚠️ 2026-11-16 复查 (E2): 这段话是**直接印在界面上的纯文本** ⇒
+    #   ① **不许留 markdown 的 `**`** —— 界面不渲染 markdown, 工人看到的是
+    #      星星号本身(「**现在还能正常测**」), 看着像界面坏了;
+    #   ② **不许写「历史库」那三个字** —— 工人读到「历史库写不进去」会直接
+    #      以为「这根盘不能用了」(盘是好的, 只是这一轮有几行没写进去)⇒
+    #      改成界面上的既有说法「没存进历史记录」;
+    #   ③ **第一句还是先讲「现在还能正常测」**(用户定的规矩, 没动)。
     if level == "critical":
         message = (
             f"{what}只剩 {_free_text(free)} 了 —— 按现在这个用量, 大约还能存 "
-            f"{left} 台设备。**现在还能正常测**, 但再写下去**这一轮的结果"
-            f"可能记不下来**(历史库写不进去)⇒ 建议先清一下盘再测。"
+            f"{left} 台设备。现在还能正常测, 但再写下去, 这一轮的结果可能"
+            f"记不下来(没存进历史记录)⇒ 建议先清一下盘再测。"
         )
     else:
         message = (
             f"{what}剩余空间 {_free_text(free)} —— 按现在这个用量, 大约还能存 "
-            f"{left} 台设备。**现在还能正常测**, 但报告快存不下了 ⇒ "
+            f"{left} 台设备。现在还能正常测, 但报告快存不下了 ⇒ "
             f"建议先清一下盘再测。"
         )
     return {

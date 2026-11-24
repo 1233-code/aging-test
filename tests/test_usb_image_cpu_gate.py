@@ -75,9 +75,12 @@ def slice_between(txt, start, end):
 
 def block_factory(txt):
     """把两道闸门从脚本里原样抠出来。"""
-    # ① 出厂断言 + 版本戳
-    a = slice_between(txt, "# ── 版本戳",
-                      'log "   写了「版本.txt」(产线一眼能认出手上这根盘是哪一版)"')
+    # ① 出厂断言(读出厂参数 + 核数/旋钮/兜底那一整段)
+    #    ⚠️ **2026-11-16: 原来这段的末尾是「写版本.txt」那行 log** ——
+    #       版本戳去掉了(用户: 盘上那几个 txt 不需要)⇒ 末尾标记换成
+    #       「出厂兜底」那行 log(它在同一段里, 位置更靠后)。
+    a = slice_between(txt, "# ── 读出厂参数(核数 / 旋钮上下界)",
+                      'log "   出厂兜底: 「死在加压途中 ⇒ 判 failed 不放行」')
     # ② console script 闸门
     i = txt.index("# 应用**不许**调 venv 里的 console script")
     j = txt.index("\nfi", i) + len("\nfi")
@@ -184,13 +187,9 @@ def main():
         check("旋钮上限 8 核" in out, "旋钮能拧到的上限是 8", out)
         check("旋钮下限 1 核" in out, "旋钮的下界是 1", out)
         stamp = os.path.join(d, "版本.txt")
-        check(os.path.exists(stamp), "版本.txt 生成了")
-        if os.path.exists(stamp):
-            with open(stamp, encoding="utf-8") as f:
-                st = f.read()
-            check("threads: 8" in st, "版本戳里写了自查命令")
-            check("8 核" in st, "版本戳里写了核数")
-            check("旋钮下限" in st, "版本戳里也写了旋钮的下界(产线自查用)")
+        check(not os.path.exists(stamp),
+              "**不再生成「版本.txt」**(2026-11-16 用户定的: 盘上那几个 txt "
+              "不需要, 用户知道怎么用就行, 不用管版本问题)")
 
     with tempfile.TemporaryDirectory() as td:
         d = make_fixture(os.path.join(td, "b"), threads="0", cap=None)
@@ -243,11 +242,8 @@ def main():
         check("WARN" in out and "满核" in out,
               "**满核警告照样触发**(它看的是「旋钮能拧到几核」, 不是出厂默认)", out)
         stamp = os.path.join(d, "版本.txt")
-        if os.path.exists(stamp):
-            with open(stamp, encoding="utf-8") as f:
-                st = f.read()
-            check("threads: 4" in st, "版本戳里的自查命令写的是 threads: 4")
-            check("旋钮上限" in st, "版本戳里分别写了「出厂默认」和「旋钮上限」")
+        check(not os.path.exists(stamp),
+              "默认 4 核那档也**不生成版本.txt**(不是只在某档才不生成)")
 
     # ── ①quinquies 旋钮拧不到 8 ⇒ 就**不该**报满核 ────────────────────
     with tempfile.TemporaryDirectory() as td:

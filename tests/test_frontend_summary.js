@@ -402,8 +402,12 @@ async function main() {
               '按钮点的是 retestNotPassed');
         check(html.includes('🔂 重测失败/跳过/没跑到 ({{ retestableCount }})'),
               '总结页按钮上写着「重测失败/跳过/没跑到」(工人一眼知道没跑到的也能重测)');
-        check(html.includes('🔂 重测失败/跳过/没跑到 ({{ historyRetestableNames(historyDetail).length }})'),
-              '历史页按钮上是同一套措辞(两个入口是同一个功能)');
+        // ⚠️ 2026-11-23: **历史记录里的重测入口撤了**(补测只在本轮结束之后
+        //   能做; 断电维修过更必须全测)⇒ 模板里不许再有第二个入口。
+        check(!html.includes('historyRetestableNames'),
+              '历史页那个重测按钮已经撤了(模板里不许再有第二个入口)');
+        check(html.includes('!retestBlocked'),
+              '总结页那个按钮受闸门管着(断电维修 ⇒ 不出现)');
     }
 
     return finish();

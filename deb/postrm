@@ -15,10 +15,65 @@ set -u
 #:   不会把外面的 DESTDIR 带进来 ⇒ 产线上它恒为空, 只给测试用。
 DESTDIR="${DESTDIR:-}"
 DATA_DIR="${AGING_TEST_DATA_DIR:-/var/lib/aging-test}"
-FILES_FILE="${AGING_TEST_FILES_FILE:-$DATA_DIR/.installed-tools.files}"
+#: ⚠️ **清单必须放在工人动不了的地方**(2026-11-16 复查出来的洞):
+#:   清单里写的是「哪些文件是我们铺出去的」, 而下面这段是**拿 root 权限**
+#:   按它 `rm` 系统文件的 ⇒ 清单要是工人能改的, 等于让工人指挥 root 删
+#:   /usr/bin 下的任意文件 (自己算一份 sha256 写进去就行)。
+#:   ⇒ 清单放在**代码根**(root:root 0755), 工人连 unlink 都做不到。
+#:   ⚠️ 老版本把清单放在数据目录(/var/lib/aging-test, 属工人)⇒ **那份不认**
+#:      (见下面「不信任」的分支): 宁可一个文件都不删, 也不能按工人写的清单删。
+FILES_FILE="${AGING_TEST_FILES_FILE:-/usr/lib/aging-test/.installed-tools.files}"
+#: ⚠️ **2026-11-16 修**: 沙箱里(DESTDIR 非空)清单在**假根**下, 而上面那行
+#:   指的是**真机**路径 ⇒ 收尾的 `rm -f "$FILES_FILE"` 删的是**真机**上那份,
+#:   假根里那份留着(下次在假根里再跑一次, 还会重复干一遍活)。
+#:   ⇒ 认假根里那份(存在就用它) —— 产线上 DESTDIR 恒为空, 这段等于没有。
+if [ -n "$DESTDIR" ] && [ -f "$DESTDIR$FILES_FILE" ]; then
+    FILES_FILE="$DESTDIR$FILES_FILE"
+fi
+#: 老版本(2026-11-16 之前)放在数据目录里的那份 —— 只用来**提醒**, 不用来删东西
+LEGACY_FILES_FILE="$DATA_DIR/.installed-tools.files"
 
 log() { echo "[aging-test] $*"; }
 warn() { echo "[aging-test] ⚠ $*" >&2; }
+
+# ── 权限判定小工具(2026-11-16) ─────────────────────────────────
+#
+#: 组的写位 = 0020, 其他人的写位 = 0002; 两者任一为 1 ⇒ 这份文件/目录
+#: **工人改得了** ⇒ 不能当可信依据。
+#:
+#: ⚠️ **2026-11-16 修: 原来按字符位切(第 2 位=组、第 3 位=其他人),
+#:    而 `stat -c %a` 是**不补零**的** ⇒ 权限 002 打成 "2" ⇒
+#:    cut -c2 / cut -c3 都切出**空串** ⇒ 一个「其他人可写」的清单
+#:    被判成「不可写」= **判为可信** ⇒ 而这份清单是拿 root 权限
+#:    按它 rm 系统文件的 ⇒ 工人改一行就能让 root 删 /usr/bin 下的任意文件。
+#:    ⇒ 现在改成**按位算**: `stat -c %a` 无论是 "2" 还是 "002" 还是 "4755",
+#:      一律按八进制数解析, 再 & 0022 判「组或其他人可写」。
+_mode_group_other_writable() {
+    local m="$1" perm
+    [ -n "$m" ] || return 0          # 读不到 ⇒ 当作**不可信**
+    case "$m" in *[!0-7]*) return 0;; esac   # 看不懂 ⇒ 当作**不可信**
+    perm=$((8#$m))                   # 八进制解析("2"⇒2, "002"⇒2, "4755"⇒2541)
+    [ $((perm & 0022)) -ne 0 ] && return 0
+    return 1
+}
+
+#: 清单**可不可信**? —— 它是「按图索骥删系统文件」的依据, 必须工人改不了。
+#: 三条**同时**成立才算可信:
+#:   ① 属主 = 跑 postrm 的那个人 (装机时是 root; 沙箱里是测试用户);
+#:   ② 清单文件本身**组/其他人不可写**;
+#:   ③ 清单所在的**目录**组/其他人不可写 (否则工人能把整个目录换掉)。
+#: 有一条不成立 ⇒ **一个文件都不删**(宁可留残留, 也不能按工人写的清单删)。
+manifest_trusted() {
+    local f="$1" owner mode_f mode_d
+    [ -f "$f" ] || return 1
+    owner="$(stat -c %u "$f" 2>/dev/null || echo "")"
+    [ -n "$owner" ] && [ "$owner" = "$(id -u)" ] || return 1
+    mode_f="$(stat -c %a "$f" 2>/dev/null || echo "")"
+    mode_d="$(stat -c %a "$(dirname "$f")" 2>/dev/null || echo "")"
+    _mode_group_other_writable "$mode_f" && return 1
+    _mode_group_other_writable "$mode_d" && return 1
+    return 0
+}
 
 if [ "$1" != "purge" ]; then
     # 普通 remove: 数据留着 (Debian 惯例 —— remove 保留数据, purge 才删)
@@ -83,7 +138,14 @@ fingerprint() {
 
 if [ -f "$FILES_FILE" ]; then
     removed=0; kept=0; kept_fingerprint=0; kept_installed=0
-    if [ "$DB_OK" = "0" ]; then
+    # ⚠️ 旧版本把清单放在数据目录(工人能改)⇒ 那份**只提醒, 不作数**
+    if [ "$LEGACY_FILES_FILE" != "$FILES_FILE" ] && [ -f "$LEGACY_FILES_FILE" ]; then
+        warn "数据目录里还有一份旧清单($LEGACY_FILES_FILE) —— 那份在工人能改的目录里, **不认**"
+    fi
+    if ! manifest_trusted "$FILES_FILE"; then
+        warn "清单 $FILES_FILE 不可信(属主或权限不对) —— **一个文件都不删**"
+        kept="$(grep -c . "$FILES_FILE" 2>/dev/null || echo 0)"
+    elif [ "$DB_OK" = "0" ]; then
         warn "dpkg 状态库读不出来 —— 判据不可用, **一个文件都不删** (宁可留残留, 也不误删系统文件)"
         kept="$(grep -c . "$FILES_FILE" 2>/dev/null || echo 0)"
     else

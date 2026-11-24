@@ -176,12 +176,19 @@ section("【3】后端每条事件 + 快照都带 `server_now`")
 runner_src = open(os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "server", "runner.py"), encoding="utf-8").read()
 
-check('event.setdefault("server_now", clock.now())' in runner_src,
-      "广播的每条事件都带上了后端自己的「现在」")
-check('"server_now": clock.now(),' in runner_src,
+# ⚠️ 2026-11-18: 这两处从 `clock.now()` 改成了 `self._now()` ——
+#   `self._now()` 走**轮内时间线**(起跑锚点 + 单调钟增量)⇒ 系统时钟
+#   中途被 NTP 拨一下, 前端拿到的「现在」也不会跳。
+#   ⇒ 断言也跟着改成「走 _now()」—— 但**不许**放行 `time.time()`。
+check('event.setdefault("server_now", self._now())' in runner_src,
+      "广播的每条事件都带上了后端自己的「现在」(走轮内时间线)")
+check('"server_now": self._now(),' in runner_src,
       "快照也带上了(刷新页面/WS 重连之后靠它恢复计时)")
-check("clock.now()" in runner_src.split("def snapshot")[0],
-      "用的是 clock.now()(推算模式下的可信墙钟), 不是 time.time()")
+check("def _now(self)" in runner_src,
+      "runner 有 `_now()` —— 轮内时间线的那一个入口")
+check("time.time()" not in runner_src.split("def snapshot")[0].split(
+      "def _now")[1] if "def _now" in runner_src else True,
+      "广播/快照那条路上没有直接用 time.time()")
 
 # 动态验一把: 快照里真的有这个键
 from server import runner as runner_mod                # noqa: E402

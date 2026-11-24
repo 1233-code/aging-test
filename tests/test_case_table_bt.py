@@ -383,6 +383,81 @@ check(m is not None and int(m.group(1)) == len(per_item_sheet),
 
 
 # ══════════════════════════════════════════════════════════════════════
+section("【6】G-23~G-27 —— §7.7 那五条口径(补测闸门 + 历史界面只给重跑整轮)")
+# ══════════════════════════════════════════════════════════════════════
+# 2026-11-23 补进来的五行。⚠️ **光有行数不够**: 上一轮复核查出来, 把 G-25 那格
+# 的「老记录 ⇒ 拦」写反(当时整轮闸对老记录是**不拦**)⇒ 表跟 §7.7.7.1 直接
+# 打架, 而**没有一条断言看得见**(74 项全绿!)⇒ 这一节把**内容**钉住。
+# ⚠️ **2026-11-24 第七轮复核后口径反过来了**: 整轮那道闸对老记录也改成
+# **拦**(`prev_boot_id_unknown`)⇒ 现在**两道闸同口径** ⇒ G-24 / G-25 两格
+# 都要写「老记录 ⇒ 也拦」, 而且**不许**再出现「不拦」那种写法。
+REQ_DOC = (_REPO / "docs" / "需求设计.md").read_text(encoding="utf-8")
+
+# 编号 -> (章节, 必须出现的关键口径, 不许出现的写法)
+G_ROWS = {
+    "G-23": ("§7.7.1", ["not_current_run", "只对刚跑完的这一轮开放"], []),
+    "G-24": ("§7.7.5", ["boot_id", "必须重跑整轮", "老记录", "⇒ **也拦**"],
+             ["⇒ **不拦**"]),
+    # ⚠️ **「全测」的基准** = 上一轮要跑的那几项, 口径 = **enabled 或实际跑过**
+    #   (跟 server/db.py 同一个口径)⇒ 表里要写出来, 否则「必须全测」漏一项
+    #   工人看不出来。
+    "G-25": ("§7.7.7", ["上一轮要跑的那几项", "老记录", "⇒ **也拦**", "enabled"],
+             ["⇒ **不拦**", "口径相反", "免得升级完第一轮就开不了"]),
+    # ⚠️ 可补测的**四种**判定(failed / error / skipped / stopped)一个都不能少
+    #   —— 少写一个 = 少一个能补测的项 = 工人补测时发现"这项不能补"。
+    "G-26": ("§7.7.7", ["failed", "error", "skipped", "stopped",
+                        "passed", "nothing_retestable"], []),
+    "G-27": ("§7.7.8", ["重跑整轮", "不许只测异常项"], []),
+}
+g_rows = [(n, c) for n, c in S1 if val(c, "A") in G_ROWS]
+check(len(g_rows) == len(G_ROWS),
+      "G-23~G-27 五行都在", [val(c, "A") for _, c in g_rows])
+
+if len(g_rows) == len(G_ROWS):
+    ids = [val(c, "A") for _, c in g_rows]
+    check(ids == sorted(ids), "五行按编号连着排", ids)
+    for num, (sec, musts, forbidden) in G_ROWS.items():
+        row = next((c for _, c in g_rows if val(c, "A") == num), {})
+        check(val(row, "B") == "通用", "%s 分组列是「通用」" % num, val(row, "B"))
+        check(val(row, "C") == "跨项通用", "%s 测试项列是「跨项通用」" % num, val(row, "C"))
+        check(val(row, "F") == "规则", "%s 类型列是「规则」" % num, val(row, "F"))
+        check(val(row, "G") == "约束", "%s 判定列是「约束」" % num, val(row, "G"))
+        check(val(row, "D") == sec, "%s 章节列是「%s」" % (num, sec), val(row, "D"))
+        # 章节号在设计文档里得**真的存在**(不许写一个没有的章节)
+        # ⚠️ 设计文档里的标题写的是「#### 7.7.7 …」(**不带 §**)⇒ 比对时要去掉 §
+        bare = sec.lstrip("§")
+        check(re.search(r"^#{3,4}\s*" + re.escape(bare) + r"\b", REQ_DOC, re.M) is not None,
+              "%s 章节号在需求设计.md 里存在(%s)" % (num, sec), val(row, "D"))
+        note = val(row, "H")
+        for kw in musts:
+            check(kw in note, "%s 说明里写到了「%s」" % (num, kw), note[:60])
+        for bad in forbidden:
+            check(bad not in note, "%s 说明里**不许**出现「%s」" % (num, bad), note[:60])
+
+    # ⚠️ **老记录的口径(2026-11-24 第七轮复核后改过)**:
+    #   补测闸(§7.7.5)跟整轮闸(§7.7.7)现在**同一个口径** —— 老记录(没有
+    #   开机 ID)⇒ **都拦**(判不出板子有没有重启过 ⇒ 没有「环境没变」的证据)。
+    #   ⚠️ 原来是「整轮闸不拦 / 补测闸拦」(两个方向**故意相反**)⇒ 那句
+    #   「口径相反」已经**作废** ⇒ 表里再写「不拦」就等于把产线的口径说反了。
+    g24 = next(c for _, c in g_rows if val(c, "A") == "G-24")
+    check("上一轮是**老记录**(没有开机 ID)⇒ **也拦**" in val(g24, "H"),
+          "G-24 写明「老记录 ⇒ 也拦」(跟 §7.7.5 判据链一致)",
+          val(g24, "H")[:80])
+    g25 = next(c for _, c in g_rows if val(c, "A") == "G-25")
+    check("上一轮是**老记录**(没有开机 ID)⇒ **也拦**" in val(g25, "H"),
+          "G-25 写明「老记录 ⇒ 也拦」(跟 §7.7.7.1 判据链第 3 条一致)",
+          val(g25, "H")[:80])
+
+    # 位置: 紧跟在 G-22 后面, 「【边界】」那行前面(通用行是最后一组)
+    g22 = [n for n, c in S1 if val(c, "A") == "G-22"]
+    edge = [n for n, c in S1 if val(c, "A") == "【边界】"]
+    nos = [n for n, _ in g_rows]
+    check(g22 and edge and nos[0] == g22[0] + 1,
+          "紧跟在 G-22 后面", "G-22=%s, G-23=%s" % (g22, nos[:1]))
+    check(edge and nos[-1] == edge[0] - 1,
+          "排在「【边界】」那行前面", "G-27=%s, 边界=%s" % (nos[-1:], edge))
+
+# ══════════════════════════════════════════════════════════════════════
 print("\n" + "=" * 60)
 if FAILS:
     print("✗ %d/%d 项没过:" % (len(FAILS), PASSES + len(FAILS)))
